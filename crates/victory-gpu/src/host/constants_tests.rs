@@ -40,7 +40,7 @@ impl Title {
             unsafe { windows_sys::Win32::Foundation::CloseHandle(section) };
             panic!("no free 64 MiB view below 4 GiB");
         };
-        let _changing = crate::watch::title_memory_remapping_range(at as usize, SIZE);
+        let _changing = crate::watch::title_memory_remapping();
         crate::watch::title_memory_remapped(at as usize, SIZE);
         crate::inplace::title_memory_section(section as usize, (2 * SIZE) as u64, false);
         crate::inplace::title_memory_view(at as usize, SIZE, section as usize, 0);
@@ -62,7 +62,7 @@ impl Title {
 
     fn remap(&self) {
         self.host.execute(&[]);
-        let _changing = crate::watch::title_memory_remapping_range(self.at as usize, SIZE);
+        let _changing = crate::watch::title_memory_remapping();
         crate::watch::title_memory_remapped(self.at as usize, SIZE);
         // SAFETY: only our title view changes; the layer's alias and any
         // older GPU references keep the old physical pages alive separately.
@@ -82,7 +82,7 @@ impl Drop for Title {
         for &(resource, start) in &self.registered {
             crate::shadow::unregister(resource, start);
         }
-        let _changing = crate::watch::title_memory_remapping_range(self.at as usize, SIZE);
+        let _changing = crate::watch::title_memory_remapping();
         crate::watch::title_memory_remapped(self.at as usize, SIZE);
         // SAFETY: all submissions are settled and the tables forgot this
         // fixture. Remaining aliases own their own view of the section.
@@ -144,7 +144,7 @@ fn shared_constants_keep_visibility_and_invalidate_large_enclosing_buffers() {
     title.commit();
     // A mapping writer must not deadlock with the buffer-table lock.
     {
-        let _changing = crate::watch::title_memory_remapping_range(start as usize, SIZE);
+        let _changing = crate::watch::title_memory_remapping();
         assert!(crate::inplace::constants_for(start, SIZE as u64).is_none());
     }
     title.register(0, SIZE);
@@ -198,16 +198,10 @@ fn check_shared_gpu_write_fences(registered: bool) {
         title.register(0, SIZE);
     }
     let start = title.at as u64;
-    let find = || {
-        if registered {
-            crate::shadow::find(start, 64)
-        } else {
-            crate::shadow::find_root(start, crate::shadow::RootKind::Uav)
-        }.expect("the shared buffer or cached region window")
-    };
+    let find = || crate::shadow::find(start, 64).expect("the shared buffer or cached region window");
     let shadow = find();
     assert!(shadow.in_place_facts().0);
-    assert_eq!(shadow.in_place_facts().2, registered, "the cached region owns its alias separately");
+    assert!(shadow.in_place_facts().2, "both paths retain ownership of their alias");
     let producer = host.new_list().expect("a producer list");
     let (up, data) = producer.upload(host, 64).expect("upload memory");
     // SAFETY: mapped upload memory; a live placed destination of 64 bytes.
@@ -216,7 +210,9 @@ fn check_shared_gpu_write_fences(registered: bool) {
         producer.list.CopyBufferRegion(&shadow.buffer, shadow.offset(start), &up, 0, 64);
     }
     shadow.gpu_writes(&producer, start, 64);
-    assert!(producer.shaders_wrote(start as usize, 64));
+    assert!(producer.deferred().copies.iter().any(|step| {
+        matches!(step, Step::GpuWrite(_, at, len) if *at == start as usize && *len == 64)
+    }));
     producer.close();
     // Hold the GPU behind a fence to ensure the consumer really waits.
     // The signal thread releases it after two seconds even if a regression

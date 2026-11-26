@@ -1,6 +1,8 @@
 //! The offline batch: every shader found goes through the translator, and
 //! what it cannot handle yet is tallied (decision 0003).
 
+pub(crate) mod host_wave;
+
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,7 +17,7 @@ use victory_shader::{
 };
 use victory_shader::{io, resource};
 
-use crate::shader::{MAX_FILE, Source, sources};
+use crate::shader::{MAX_FILE, Source, scan::FileScan, sources};
 
 #[derive(Default)]
 struct Tally {
@@ -64,12 +66,6 @@ struct Tally {
     cs_emitted: usize,
     cs_validated: usize,
     cs_pipelines: usize,
-    /// Compute programs that take the number of their first group
-    /// (`emit::USER_GROUP_BASE`: a dispatch of more groups than the host
-    /// runs in one dimension is run in parts for them).
-    cs_group_base: usize,
-    /// Programs doing f16 arithmetic in native `half` (`VICTORY_HOST_NATIVE16=1`).
-    native16: usize,
     /// The same for mesh programs.
     ms_programs: usize,
     ms_emitted: usize,
@@ -132,8 +128,6 @@ impl Tally {
         self.cs_emitted += other.cs_emitted;
         self.cs_validated += other.cs_validated;
         self.cs_pipelines += other.cs_pipelines;
-        self.cs_group_base += other.cs_group_base;
-        self.native16 += other.native16;
         self.ms_programs += other.ms_programs;
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
@@ -164,7 +158,7 @@ struct Checks {
 /// translated into the run's shader cache, on `jobs` threads; nothing is
 /// made on the GPU. A run of the title then finds them there instead of
 /// translating each at its first use.
-pub fn warm_hashes(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()> {
+pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>, wave: Option<u32>) -> Result<()> {
     // `--warm all`: every container found, whatever its hash.
     let all = file.as_os_str() == "all";
     let mut wanted: HashSet<String> = HashSet::new();
@@ -201,7 +195,7 @@ pub fn warm_hashes(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Res
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    host_wave::spawn(s, wave, || {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else {
                                 continue;
@@ -247,13 +241,34 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    wave: Option<u32>,
 ) -> Result<()> {
-    let paths = crate::default_paths(paths)?;
-    // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
-        victory_shader::emit::set_host_max_wave(n);
+    // Dumped shaders and validator reports are game-derived (rule #1).
+    if let Some(dir) = std::env::var_os("VICTORY_EMIT_DUMP") {
+        victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
+    let paths = crate::default_paths(paths)?;
+    let host_caps = if pipelines {
+        let host = Host::new(false).map_err(anyhow::Error::msg)?;
+        if let Some(name) = host.adapter_name() {
+            println!("pipeline adapter: {name}");
+        }
+        host.translation_caps()
+    } else {
+        None
+    };
+    // Without VICTORY_HOST_WAVE / VICTORY_HOST_MAX_WAVE (`wave`, set per
+    // worker), translate as for the adapter the pipelines are made on.
+    if wave.is_none()
+        && let Some((lanes, _)) = host_caps
+    {
+        victory_shader::emit::set_host_max_wave(lanes);
+    }
+    // `VICTORY_HOST_RDNA=1`: as for an AMD RDNA card (`VICTORY_RDNA_FLOAT`).
+    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").map_or_else(
+        || host_caps.is_some_and(|(_, rdna)| rdna),
+        |v| v == "1",
+    ));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
@@ -262,9 +277,6 @@ pub fn run(
             dll.as_ref()
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
-    }
-    if pipelines {
-        Host::new(false).map_err(anyhow::Error::msg)?;
     }
     let pairs: Vec<(String, String)> = std::env::var("VICTORY_PAIRS")
         .unwrap_or_default()
@@ -292,7 +304,7 @@ pub fn run(
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    host_wave::spawn(s, wave, || {
                         let mut t = Tally {
                             list,
                             ..Tally::default()
@@ -360,8 +372,6 @@ pub fn run(
         "             {} emitted of {} compute programs; {} validated, {} pipelines",
         t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
     );
-    println!("             {} of the compute programs take a group base", t.cs_group_base);
-    println!("             {} of the programs do f16 arithmetic in native half", t.native16);
     println!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
@@ -397,187 +407,85 @@ pub fn run(
     Ok(())
 }
 
-/// The warm-up (`--cache`): every distinct container found goes through
-/// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
-/// same code, so a run finds it translated or refused. With `pipelines`,
-/// the shader pack's pipelines go into the pipeline library. Set
-/// `used_pipelines` to limit prebuild to previously requested keys.
-#[cfg(windows)]
-pub fn warm(
-    paths: Vec<PathBuf>,
-    jobs: Option<usize>,
-    pipelines: bool,
-    used_pipelines: bool,
-) -> Result<()> {
-    use victory_gpu::shader_cache::PrecompileOutcome;
-
+/// Every shader found into the cache runs translate from.
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    anyhow::ensure!(threads > 0, "--jobs must be at least 1");
-    let paths = crate::default_paths(paths)?;
-    let dir = victory_core::Config::load()?.cache_subdir("shaders")?;
-    anyhow::ensure!(victory_gpu::shader_cache::prepare_host(), "no host D3D12 device");
-    anyhow::ensure!(
-        victory_gpu::shader_cache::use_shader_cache(dir.clone()),
-        "no shader cache in {}",
-        dir.display(),
-    );
-    // The pre-build's key listing (diagnostics) translates nothing.
-    if pipelines && std::env::var_os("VICTORY_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads, used_pipelines);
-    }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    // Cached translations, new translations, cached refusals, new refusals.
-    let counts = [const { AtomicUsize::new(0) }; 4];
+    let done = AtomicUsize::new(0);
+    let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let lines = Mutex::new(Vec::<String>::new());
+    let mut scan = FileScan::new(MAX_FILE, false);
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
-                continue;
-            }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
+        for (path, data) in scan.files(root) {
             let jobs = sources(&data);
-            let [cached, translated, cached_refusals, refused] = &counts;
-            run_reported(
-                entry.path(),
-                jobs.len(),
-                "containers",
-                threads,
-                started,
-                |index| {
-                    let Some(bytes) = jobs[index].bytes() else {
-                        return Ok(());
-                    };
-                    // As the title passes it: the container's own size
-                    // (a raw source runs on to the end of the file).
-                    let size = bytes.get(0x18..0x1c).map_or(0, |b| {
-                        u32::from_le_bytes(b.try_into().expect("4")) as usize
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|| {
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let Some(bytes) = job.bytes() else { continue };
+                            let hash = blake3::hash(&bytes);
+                            if !lock(&seen).insert(hash) {
+                                continue;
+                            }
+                            match victory_hle::modules::d3d12x::precompile(&bytes) {
+                                Ok(_) => {
+                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if n.is_multiple_of(1000) {
+                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                    }
+                                }
+                                Err(why) => {
+                                    let hex = hash.to_hex()[..16].to_owned();
+                                    if list.is_some() {
+                                        let line = format!("{hex}	{}{}	{why}", path.display(), job.label());
+                                        lock(&lines).push(line);
+                                    }
+                                    let mut failed = lock(&failed);
+                                    failed.entry(why).or_insert((0, hex)).0 += 1;
+                                }
+                            }
+                        }
                     });
-                    let Some(container) = bytes.get(..size).filter(|c| c.len() >= 32) else {
-                        return Ok(());
-                    };
-                    if !lock(&seen).insert(blake3::hash(container)) {
-                        return Ok(());
-                    }
-                    let k = match victory_gpu::shader_cache::precompile_shader(container) {
-                        Ok(PrecompileOutcome::Cached) => 0,
-                        Ok(PrecompileOutcome::Translated) => 1,
-                        Ok(PrecompileOutcome::CachedRefusal) => 2,
-                        Ok(PrecompileOutcome::Refused) => 3,
-                        Err(error) => anyhow::bail!("could not warm the shader cache: {error}"),
-                    };
-                    counts[k].fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                },
-                || {
-                    let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                    format!(
-                        "; all files so far: {} cached, {} translated, {} cached refusals, {} newly refused",
-                        n(cached),
-                        n(translated),
-                        n(cached_refusals),
-                        n(refused),
-                    )
-                },
-            )?;
-        }
-    }
-    let [cached, translated, cached_refusals, refused] = counts.map(AtomicUsize::into_inner);
-    let bytes: u64 = walkdir::WalkDir::new(&dir)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum();
-    println!("cache        {} ({} MB)", dir.display(), bytes >> 20);
-    println!(
-        "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {cached_refusals} cached refusals, {refused} newly refused",
-        cached + translated + cached_refusals + refused,
-        started.elapsed().as_secs_f64()
-    );
-    if pipelines {
-        crate::prebuild::run(&paths, threads, used_pipelines)?;
-    }
-    Ok(())
-}
-
-/// Runs a file's jobs and reports progress on stderr every second on a
-/// terminal or every ten seconds otherwise. Prints a final line on completion.
-#[cfg(windows)]
-pub(crate) fn run_reported(
-    file: &Path,
-    jobs: usize,
-    what: &str,
-    threads: usize,
-    started: std::time::Instant,
-    run: impl Fn(usize) -> Result<()> + Sync,
-    extra: impl Fn() -> String,
-) -> Result<()> {
-    use std::io::IsTerminal;
-    use std::sync::{OnceLock, mpsc};
-
-    let workers = threads.min(jobs);
-    if workers == 0 {
-        return Ok(());
-    }
-    let terminal = std::io::stderr().is_terminal();
-    let every = std::time::Duration::from_secs(if terminal { 1 } else { 10 });
-    let next = AtomicUsize::new(0);
-    let completed = AtomicUsize::new(0);
-    let error = OnceLock::new();
-    let line = || {
-        let done = completed.load(Ordering::Relaxed);
-        format!(
-            "{}: {done} of {jobs} {what} ({}%), {:.0} s{}",
-            file.display(),
-            done * 100 / jobs,
-            started.elapsed().as_secs_f64(),
-            extra()
-        )
-    };
-    std::thread::scope(|scope| {
-        // The last worker drops the last sender, waking the reporter immediately.
-        let (alive, finished) = mpsc::channel::<()>();
-        for _ in 0..workers {
-            let alive = alive.clone();
-            let (next, completed, error, run) = (&next, &completed, &error, &run);
-            scope.spawn(move || {
-                while error.get().is_none() {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= jobs {
-                        break;
-                    }
-                    if let Err(e) = run(index) {
-                        let _ = error.set(e);
-                        break;
-                    }
-                    completed.fetch_add(1, Ordering::Relaxed);
                 }
-                drop(alive);
             });
         }
-        drop(alive);
-        while finished.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
-            if terminal {
-                eprint!("\r{}", line());
+    }
+    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = &list {
+        let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
+        lines.sort();
+        std::fs::write(list, lines.join("
+") + "
+")?;
+    }
+    println!(
+        "{} shaders in the cache, {} do not translate, {:.0} s",
+        done.load(Ordering::Relaxed),
+        failed.values().map(|f| f.0).sum::<usize>(),
+        started.elapsed().as_secs_f64()
+    );
+    let (stale, refreshed, changed) = victory_hle::modules::d3d12x::stale_shaders();
+    if stale > 0 {
+        println!(
+            "{refreshed} of {stale} translations an earlier build of the translator had cached translated again, {changed} came out different{}",
+            if changed > 0 {
+                " (a change of the translator's output: victory_shader::TRANSLATOR_VERSION should have been bumped)"
             } else {
-                eprintln!("{}", line());
+                ""
             }
-        }
-    });
-    eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
-    error.into_inner().map_or(Ok(()), Err)
-}
-
-#[cfg(not(windows))]
-pub fn warm(_: Vec<PathBuf>, _: Option<usize>, _: bool, _: bool) -> Result<()> {
-    anyhow::bail!("precompiling shaders requires Windows D3D12")
+        );
+    }
+    for (why, (n, hash)) in failed {
+        println!("  {n:>5}  {why}  (e.g. {hash})");
+    }
+    println!("{scan}");
+    Ok(())
 }
 
 fn translate(
@@ -613,7 +521,7 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
+    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -731,7 +639,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
@@ -811,28 +719,11 @@ fn check(
     if let Some(keep) = &checks.keep {
         lock(keep).push((label(), shader.clone()));
     }
-    if shader.stage == HwStage::Cs
-        && shader.user_data.iter().any(|u| u.root == RootType::Other(emit::USER_GROUP_BASE))
-    {
-        t.cs_group_base += 1;
-        if t.list {
-            t.lines.push(format!("{}  takes a group base", label()));
-        }
-    }
-    // Native 16-bit operations (SFI0), where f16 arithmetic is native `half`.
-    let features = |c: Container<'_>| -> Option<u64> {
-        let bytes = c.part(FourCC::SFI0)?.data.get(..8)?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
-    };
-    let native16 = Container::parse(&shader.dxil)
-        .ok()
-        .and_then(features)
-        .is_some_and(|f| f & 0x4_0000 != 0);
-    if native16 {
-        t.native16 += 1;
-        if t.list {
-            t.lines.push(format!("{}  does f16 arithmetic in native half", label()));
-        }
+    // With `--list`: a hash of the module and of what the host binds for it,
+    // to show which shaders a change to the translator touches.
+    if t.list {
+        let hash = blake3::hash(format!("{shader:?}").as_bytes()).to_hex();
+        t.lines.push(format!("{}  emitted {}", label(), &hash[..16]));
     }
     // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
     if t.list
@@ -865,6 +756,9 @@ fn check(
         }
     }
     let Some(v) = checks.validator.as_mut() else {
+        if t.list && checks.host.is_none() {
+            t.lines.push(format!("{}  emitted", label()));
+        }
         return;
     };
     match v.validate(&mut shader.dxil) {
@@ -1059,7 +953,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
         for &g in guards.iter().flatten() {
             t.guarded += 1;
             let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
+            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
         }
     }
     for exit in &s.exits {
@@ -1079,4 +973,25 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Shader dumps are game-derived, so a dump directory in the repo is refused.
+    #[test]
+    fn emit_dump_inside_repo_is_refused() {
+        // SAFETY: no other test in this binary touches the environment.
+        unsafe { std::env::set_var("VICTORY_EMIT_DUMP", env!("CARGO_MANIFEST_DIR")) };
+        let missing = std::env::temp_dir().join("victory-translate-no-such-dir");
+        let err = super::run(vec![missing], false, false, false, Some(1), None).unwrap_err();
+        // SAFETY: as above; unset so a later test's `run` is not refused.
+        unsafe { std::env::remove_var("VICTORY_EMIT_DUMP") };
+        assert!(
+            matches!(
+                err.downcast_ref(),
+                Some(victory_core::PolicyError::InsideRepo { .. })
+            ),
+            "{err}"
+        );
+    }
 }

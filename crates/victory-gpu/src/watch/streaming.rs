@@ -1,7 +1,8 @@
 //! Opt-in batching of write guards for consecutive stores from a small
 //! store loop (VICTORY_GUARD_BATCH=1). This deliberately marks extra blocks
 //! dirty, not clean: every opened block goes through the usual journal and
-//! alias handling. The caller clips the batch at gaps and armed snapshots.
+//! alias handling. The caller clips the batch at gaps and holds claims on
+//! every affected block and alias when the parent's shared guards are used.
 
 use super::BLOCK;
 
@@ -152,10 +153,15 @@ mod tests {
             // Artificially report the first three stores from the same PC,
             // before doing them: the same entry used by the real handler.
             for i in 0..3 {
-                assert!(handle_write_fault(at + i * BLOCK, 0x5555));
+                assert_ne!(open_faulted_from(at + i * BLOCK, 0x5555).0, 0);
                 ((at + i * BLOCK) as *mut u8).write_volatile(0x74);
             }
-            assert!((0..18).all(|i| writable(at + i * BLOCK) && writable(other + i * BLOCK)));
+            assert!((0..18).all(|i| writable(at + i * BLOCK)));
+            // The new renderer opens only the faulting view by default.
+            // Other aliases stay protected but must still be reported dirty.
+            for i in 0..18 {
+                assert_eq!(writable(other + i * BLOCK), !open_one_view());
+            }
             assert!(!writable(at + 18 * BLOCK), "the bounded batch ends here");
             for base in [at, other] {
                 let changed = guard(base, base + SIZE).unwrap();
@@ -170,19 +176,6 @@ mod tests {
                 0,
                 "opening a neighbour changes no bytes"
             );
-            assert!(arm(other + 5 * BLOCK, other + 6 * BLOCK));
-            for i in 0..3 {
-                assert!(handle_write_fault(at + i * BLOCK, 0x5555));
-            }
-            assert!(writable(at + 4 * BLOCK));
-            assert!(
-                !writable(at + 5 * BLOCK),
-                "an armed neighbour at another alias stops the batch"
-            );
-            assert!(matches!(
-                armed_take(other + 5 * BLOCK),
-                Some(Armed::Untouched)
-            ));
             title_memory_remapped(at, SIZE);
             title_memory_remapped(other, SIZE);
             mem::UnmapViewOfFile(one);

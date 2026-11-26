@@ -1,9 +1,9 @@
 //! Split large CPU staging copies while retaining the existing VRAM buffer.
 //! Opt-in VICTORY_REFRESH_WORKERS=1. Small copies and copies already inside
 //! a parallel batch keep the original path. Every chunk uses copy_mapped's
-//! normal fault recovery, sparse-page zero filling and lazy-copy handling.
+//! normal fault recovery and sparse-page zero filling.
 
-use super::{Job, PAGE, WIDE_ACTIVE, wide, wide_worker_count};
+use super::{Job, PAGE, WIDE_ACTIVE, wide, wide_threads};
 
 const LEAST: usize = 16 << 20;
 
@@ -36,8 +36,7 @@ pub(super) unsafe fn copy_to_host(dst: *mut u8, src: *const u8, len: usize) -> b
     if len < LEAST || WIDE_ACTIVE.get() || !on() {
         return false;
     }
-    let threads =
-        wide_worker_count(std::thread::available_parallelism().map_or(4, |n| n.get())) + 1;
+    let threads = wide_threads() + 1;
     // SAFETY: forwarded lifetime, size and exclusive-ownership requirements.
     unsafe { copy_split(dst, src, len, threads) };
     COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

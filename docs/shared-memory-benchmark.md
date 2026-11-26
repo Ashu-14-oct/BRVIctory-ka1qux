@@ -15,6 +15,12 @@ They describe the registered-buffer path at the time of measurement.
 Re-run the comparison before treating these timings as a baseline for
 the merged code.
 
+The parent then changed renderer bases in `9d7416e` (merged locally through
+`05e4d50` on 2026-11-27). The benchmark harness and bounded sharing path
+were adapted to that architecture, but the timing tables below still come
+from the earlier renderer. The new copy-queue uploader replaces our older
+texture worker; the launcher's current settings are in `scripts/play.ps1`.
+
 ## Method
 
 The optimized `diag` test binary runs ten workloads with the option off

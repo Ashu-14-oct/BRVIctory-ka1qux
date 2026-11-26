@@ -173,7 +173,7 @@ impl Title {
         };
         let start = at as usize;
         {
-            let _mapping = crate::watch::title_memory_remapping_range(start, bytes);
+            let _mapping = crate::watch::title_memory_remapping();
             crate::watch::title_memory_remapped(start, bytes);
             // SAFETY: commit and initialize this view before any GPU use.
             unsafe {
@@ -208,7 +208,7 @@ impl Drop for Title {
     fn drop(&mut self) {
         settle_now(WHY_SYNC);
         crate::shadow::unregister(self.at as usize, self.at as u64);
-        let _mapping = crate::watch::title_memory_remapping_range(self.at as usize, self.bytes);
+        let _mapping = crate::watch::title_memory_remapping();
         crate::watch::title_memory_remapped(self.at as usize, self.bytes);
         // SAFETY: all uses are finished; a shared Shadow owns a separate
         // view, which is released when the final reference is dropped.
@@ -334,7 +334,8 @@ void main(uint3 id : SV_DispatchThreadID) {
                 )
                 .unwrap();
         }
-        let frequency = host.timestamp_frequency();
+        // SAFETY: the benchmark owns a live direct queue.
+        let frequency = unsafe { host.queue.GetTimestampFrequency() }.expect("GPU timestamp frequency");
         assert_ne!(frequency, 0, "GPU timestamps are required");
         let list = host.new_list().unwrap();
         list.close();
@@ -587,7 +588,10 @@ fn shared_constants_native_benchmark() {
     }
     let host = host().expect("native D3D12 device");
     assert!(
-        !host.software(),
+        host.adapter.as_ref().is_some_and(|adapter| {
+            // SAFETY: a plain query of the live host adapter.
+            unsafe { adapter.GetDesc1() }.is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+        }),
         "this benchmark requires a hardware adapter"
     );
     assert!(
