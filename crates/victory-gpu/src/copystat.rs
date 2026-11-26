@@ -152,6 +152,14 @@ pub(crate) enum C {
     CleanNotNoted,
     CleanMoved,
     CleanSame,
+    /// What the guards ask of Windows (`watch`): protection changes, queries
+    /// of a region (`VirtualQuery`), questions about a placeholder
+    /// (`NtQueryVirtualMemory`), and blocks passed over as known holes in a
+    /// placeholder (`VICTORY_WATCH_INTERVALS=1`, no question asked).
+    WatchProtects,
+    WatchQueries,
+    WatchPlaceholderQueries,
+    WatchHolesSkipped,
 }
 const COUNTERS: usize = 96;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -701,6 +709,19 @@ fn log_memory_map() {
     );
 }
 
+/// Sources of lines for the memory report that other crates keep (each
+/// returns its lines; the report prefixes them with `memory, `).
+static MEMORY_LINES: Mutex<Vec<fn() -> Vec<String>>> = Mutex::new(Vec::new());
+
+/// Adds a source of lines to the memory report, logged with the others
+/// every few seconds; the same function twice counts once.
+pub fn add_memory_lines(source: fn() -> Vec<String>) {
+    let mut sources = MEMORY_LINES.lock().unwrap_or_else(|e| e.into_inner());
+    if !sources.iter().any(|&known| known as usize == source as usize) {
+        sources.push(source);
+    }
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -908,6 +929,14 @@ fn log_memory() {
     }
     if crate::unified::on() {
         crate::unified::say();
+    }
+    // What other crates add to the memory lines (the runtime's census of
+    // the title's physical pages).
+    let sources: Vec<fn() -> Vec<String>> = MEMORY_LINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for source in sources {
+        for line in source() {
+            tracing::info!("memory, {line}");
+        }
     }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
@@ -1351,6 +1380,21 @@ pub(crate) fn log(frames: f64) {
         crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
         c[C::GuardAsks as usize],
         c[C::GuardAllClean as usize],
+    );
+    tracing::info!(
+        "  watch per frame: {:.0} askings {:.2} ms (the kernel's write watch and the guards), {:.2} ms of them \
+         in the guards; asked of Windows by the guards: {:.0} protection changes, {:.0} region queries, {:.0} \
+         placeholder questions; {:.0} blocks passed over as known holes of a placeholder (VICTORY_WATCH_INTERVALS=1: {}); \
+         {:.0} guard faults",
+        c[C::Watches as usize],
+        ms(c[C::WatchUs as usize]),
+        ms(c[C::GuardUs as usize]),
+        c[C::WatchProtects as usize],
+        c[C::WatchQueries as usize],
+        c[C::WatchPlaceholderQueries as usize],
+        c[C::WatchHolesSkipped as usize],
+        if crate::watch::intervals() { "on" } else { "off" },
+        c[C::GuardFaults as usize],
     );
     tracing::info!(
         "  refreshes of guarded view memory per frame by their clean span: {:.0} not noted all clean, {:.0}          noted but their regions changed since, {:.0} unchanged (passed over); regions of {} KiB          (VICTORY_CLEAN_REGION_KB)",

@@ -177,6 +177,15 @@ fn shared_constants_keep_visibility_and_invalidate_large_enclosing_buffers() {
 
 #[test]
 fn shared_constants_keep_gpu_write_declarations_and_fence_waits() {
+    check_shared_gpu_write_fences(true);
+}
+
+#[test]
+fn cached_shared_regions_keep_gpu_write_fences_and_remap_invalidation() {
+    check_shared_gpu_write_fences(false);
+}
+
+fn check_shared_gpu_write_fences(registered: bool) {
     let Some(host) = enabled_host() else { return };
     if !late() {
         eprintln!("shared constants fence test: late submissions must be enabled");
@@ -185,10 +194,20 @@ fn shared_constants_keep_gpu_write_declarations_and_fence_waits() {
     host.execute(&[]);
     let mut title = Title::new(host);
     title.commit();
-    title.register(0, SIZE);
+    if registered {
+        title.register(0, SIZE);
+    }
     let start = title.at as u64;
-    let shadow = crate::shadow::find(start, 64).expect("the shared buffer");
+    let find = || {
+        if registered {
+            crate::shadow::find(start, 64)
+        } else {
+            crate::shadow::find_root(start, crate::shadow::RootKind::Uav)
+        }.expect("the shared buffer or cached region window")
+    };
+    let shadow = find();
     assert!(shadow.in_place_facts().0);
+    assert_eq!(shadow.in_place_facts().2, registered, "the cached region owns its alias separately");
     let producer = host.new_list().expect("a producer list");
     let (up, data) = producer.upload(host, 64).expect("upload memory");
     // SAFETY: mapped upload memory; a live placed destination of 64 bytes.
@@ -235,4 +254,14 @@ fn shared_constants_keep_gpu_write_declarations_and_fence_waits() {
     assert_eq!(got, [0xa5; 64]);
     // SAFETY: the completed GPU store is visible in the title's own view.
     assert_eq!(unsafe { std::slice::from_raw_parts(title.at, 64) }, &[0xa5; 64]);
+    if !registered {
+        title.remap();
+        // SAFETY: the replacement view is committed and no work is pending.
+        unsafe { std::ptr::write_bytes(title.at, 0x68, 64) };
+        let replacement = find();
+        assert!(!Arc::ptr_eq(&shadow, &replacement));
+        assert!(replacement.in_place_facts().0);
+        assert_eq!(fetch(host, &replacement, start), vec![0x68; 64]);
+        assert_eq!(fetch(host, &shadow, start), vec![0xa5; 64], "old references keep the old section pages");
+    }
 }

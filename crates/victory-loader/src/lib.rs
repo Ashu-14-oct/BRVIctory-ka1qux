@@ -23,8 +23,12 @@
 
 #[cfg(windows)]
 mod crash;
+#[cfg(windows)]
+pub mod descriptor_sites;
 pub mod prepare;
 pub mod resolve;
+#[cfg(windows)]
+mod sse4a;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
@@ -39,6 +43,7 @@ mod windows;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    wait_fault_line,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;

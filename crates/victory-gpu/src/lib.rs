@@ -64,10 +64,18 @@ mod inplace;
 #[cfg(windows)]
 mod unified;
 #[cfg(windows)]
+mod port;
+#[cfg(windows)]
+pub mod port_descriptors;
+#[cfg(windows)]
 mod material_demand;
 pub mod list;
 pub mod object;
 pub mod pipeline;
+#[cfg(windows)]
+mod cores;
+#[cfg(windows)]
+mod heapprint;
 #[cfg(windows)]
 mod plaincopy;
 #[cfg(windows)]
@@ -78,6 +86,8 @@ mod profile;
 mod unified_probe;
 #[cfg(all(test, windows))]
 mod card_commit_probe;
+#[cfg(all(test, windows))]
+mod gpu_upload_probe;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]
@@ -95,6 +105,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+mod window_upload;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 #[cfg(windows)]
@@ -103,16 +115,20 @@ mod texture;
 mod watch;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{add_frame_line_source, on_failure};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use bake_probe::{
     Writer as BakeProbeWriter, dstorage_tag as bake_probe_dstorage_tag, note as bake_probe_note,
     note_signal as bake_probe_dstorage_signal, probe_on as bake_probe_on,
 };
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use copystat::add_memory_lines;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use unified::{in_place_on, title_memory_change};
+#[cfg(windows)]
+pub use port::on as port_constants_on;
 #[cfg(windows)]
 pub use lazy::{kernel_will_read, lazy_back_on, title_memory_commit, title_memory_release, title_memory_reserved};
 #[cfg(windows)]
@@ -121,3 +137,15 @@ pub use watch::{
     title_memory_remapped, title_memory_remapping, title_memory_remapping_range, title_memory_written,
     title_pages_changed, title_pages_told, writing_async as kernel_will_write_async, writing_held as kernel_will_write,
 };
+
+/// Tests that map, commit and free memory of their own, and look at tables
+/// the layer keeps by address (write watching, windows of title memory, the
+/// runs found in private memory), take this for their whole run: memory one
+/// of them frees is memory another is given at the same address, with what
+/// the first left in those tables still there, and the two tests found each
+/// other's guards and windows when the whole suite ran at once.
+#[cfg(all(test, windows))]
+pub(crate) fn address_space() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}

@@ -9,6 +9,12 @@ The benchmark uses generated physical pages and a small compute shader
 written in this repository. It requires no game files. These timings are
 not game frame times or a prediction of game FPS.
 
+These measurements precede the parent merge through `5940d00`, which adds
+cached section windows, more write-watch changes and an AVX2 build target.
+They describe the registered-buffer path at the time of measurement.
+Re-run the comparison before treating these timings as a baseline for
+the merged code.
+
 ## Method
 
 The optimized `diag` test binary runs ten workloads with the option off

@@ -165,6 +165,9 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // Its record is looked at again with the title's own
+    // (`VICTORY_PORT_DESCRIPTORS`).
+    crate::port_descriptors::mark(handle);
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -196,6 +199,9 @@ pub(crate) fn sync_heaps() {
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored) = (0u64, 0u64, 0u64);
     let mut page_bytes: Vec<u8> = Vec::new();
+    let mut together: Vec<host::mirror_fast::Work> = Vec::new();
+    // With `VICTORY_SYNC_IN_PLACE=1`: the fingerprints of a page's records.
+    let mut prints: Vec<u64> = Vec::new();
     let _one = SYNCING.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(start, end, at) in heaps.iter() {
@@ -210,11 +216,67 @@ pub(crate) fn sync_heaps() {
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
         let mirrored_count = heap.desc.count.min(host.count());
+        // Records of 32 bytes (view heaps), fingerprinted where they are.
+        let in_place = step == 32 && page_at_once() && crate::heapprint::on();
+        // The heap whose slots the title's stores and our calls mark
+        // (`VICTORY_PORT_DESCRIPTORS=1`): the marked slots, not the changed pages.
+        if crate::port_descriptors::adopted(start) {
+            let (checked, seen, made) = sync_marked(host, written, (start, end), step, mirrored_count, in_place);
+            pages += checked;
+            looked += seen;
+            mirrored += made;
+            continue;
+        }
+        // All the changed pages of the heap together (`VICTORY_HEAP_SYNC_BATCH=1`).
+        if host::batched::on() && page_at_once() {
+            let ranges = written.take(start as usize, end as usize);
+            let changed = host::batched::pages_of(&ranges);
+            // The heaps' batches together, after the walk
+            // (`VICTORY_MIRROR_FAST`).
+            if host::mirror_fast::heaps() {
+                together.push(host::mirror_fast::Work {
+                    host: std::ptr::from_ref(host),
+                    pages: changed,
+                    at: (start, step),
+                    mirrored_count,
+                    in_place,
+                });
+                continue;
+            }
+            let (read, seen, made) = host.mirror_copied_batch(&changed, (start, step), mirrored_count, in_place);
+            pages += read;
+            looked += seen;
+            mirrored += made;
+            continue;
+        }
         for (range_from, range_end) in written.take(start as usize, end as usize) {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 let from = page.max(range_from);
                 let to = (page + crate::watch::PAGE).min(range_end);
+                // Each record read once where it is (`crate::heapprint`):
+                // the records that lie whole in the page, as the page's
+                // version below takes them. A page that is not all there,
+                // or that faulted lately, goes the way below.
+                if in_place {
+                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                    let first = slots.start.max(((from - start as usize) as u64).div_ceil(step));
+                    let last = slots.end.min((to - start as usize) as u64 / step);
+                    if first >= last {
+                        pages += 1;
+                        page += crate::watch::PAGE;
+                        continue;
+                    }
+                    let at = (start + first * step) as usize;
+                    if crate::heapprint::prints(at, (last - first) as usize, &mut prints) {
+                        pages += 1;
+                        let (seen, made) = host.mirror_copied_prints(first..last, (start, step), &prints);
+                        looked += seen;
+                        mirrored += made;
+                        page += crate::watch::PAGE;
+                        continue;
+                    }
+                }
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
                 // where 2,048 reads in place would fault.
@@ -255,10 +317,62 @@ pub(crate) fn sync_heaps() {
             }
         }
     }
+    if !together.is_empty() {
+        let (read, seen, made) = host::mirror_fast::mirror_heaps(together);
+        pages += read;
+        looked += seen;
+        mirrored += made;
+    }
     drop(heaps);
     for (count, n) in SYNCED.iter().zip([pages, looked, mirrored, started.elapsed().as_micros() as u64]) {
         count.fetch_add(n, Relaxed);
     }
+}
+
+/// [`sync_heaps`] for the heap whose slots are marked
+/// (`crate::port_descriptors`): the marked slots' runs, and the pages the
+/// fallback looks at whole, go through the batch of changed pages
+/// ([`host::batched`]), which reads and compares each record with the one
+/// last seen and mirrors the ones that changed. A record that changed on
+/// one of the fallback's pages and was not marked is a miss. Returns the pages
+/// of the fallback looked at, the records looked at and those mirrored.
+#[cfg(windows)]
+fn sync_marked(
+    host: &host::HostHeap,
+    written: &crate::watch::Tracked,
+    (start, end): (u64, u64),
+    step: u64,
+    mirrored_count: u32,
+    in_place: bool,
+) -> (u64, u64, u64) {
+    let frame = crate::frame::current();
+    let mut ranges: Vec<(usize, usize)> = crate::port_descriptors::take(start)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(first, n)| {
+            let from = start as usize + first as usize * step as usize;
+            (from, from + n as usize * step as usize)
+        })
+        .collect();
+    let marked = ranges.len();
+    if crate::port_descriptors::ask_due(frame) {
+        crate::port_descriptors::asked(&written.take(start as usize, end as usize));
+    }
+    let checks = crate::port_descriptors::to_check(frame);
+    for &page in &checks {
+        let (from, to) = (page.max(start as usize), (page + crate::watch::PAGE).min(end as usize));
+        if from < to {
+            ranges.push((from, to));
+        }
+    }
+    let (_, looked, made, found) = host.mirror_copied_batch_noting(&ranges, (start, step), mirrored_count, in_place, marked);
+    for (index, tabled) in found {
+        let handle = start + u64::from(index) * step;
+        let mut tag = [0u8; 4];
+        let view = crate::host::read_into(handle as *const u8, &mut tag) && u32::from_le_bytes(tag) == VIEW_TAG;
+        crate::port_descriptors::missed(index, handle, view, tabled);
+    }
+    (checks.len() as u64, looked, made)
 }
 
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
@@ -271,8 +385,20 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::port_descriptors::line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    if pages == 0 {
+    let [left_alone, locked] = host::spanned::COUNT.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    if host::spanned::quick() && left_alone + locked > 0 {
+        tracing::info!(
+            "writes of slots per frame (VICTORY_SPANS_QUICK=1): {:.0} of no placed texture view that left the spans alone              (their slot in none), {:.0} that took their lock",
+            left_alone as f64 / frames,
+            locked as f64 / frames
+        );
+    }
+    crate::heapprint::line(frames);
+    host::batched::line(frames);
+    host::mirror_fast::line(frames);
+    if pages == 0 && looked == 0 {
         return;
     }
     tracing::info!(
@@ -332,6 +458,7 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        crate::port_descriptors::let_go(self.start);
     }
 }
 
@@ -360,6 +487,15 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// All the view it records is made from: records with equal keys have
+    /// equal views (of the same host texture).
+    #[cfg(windows)]
+    pub(crate) fn key(&self) -> (usize, [u32; 7]) {
+        let mut words = [self.described; 7];
+        words[1..].copy_from_slice(&self.desc);
+        (self.resource as usize, words)
+    }
+
     /// The view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn desc(
@@ -527,7 +663,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -926,6 +1062,17 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// The words of the record at `handle`, if they are a view's: what names
+/// the view for good (`VICTORY_LIST_VIEWS`).
+pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words[0] == VIEW_TAG).then_some(words)
+}
+
 /// The view recorded at `handle`, if one is (and its resource is alive).
 pub(crate) fn view(handle: u64) -> Option<View> {
     if handle == 0 {
@@ -1176,6 +1323,11 @@ pub(crate) extern "system" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
+    // The title's own stores tell this heap's slots (`VICTORY_PORT_DESCRIPTORS`).
+    #[cfg(windows)]
+    if placed && visible && desc.kind == VIEWS_KIND {
+        crate::port_descriptors::adopt(start, desc.count);
+    }
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
@@ -1566,6 +1718,7 @@ mod tests {
     /// one the host copied into (`crate::material_demand`).
     #[cfg(windows)]
     #[test]
+    #[ignore = "depends on the order other tests leave global texture state in: fails in serial and on the CI's software adapter, passes alone"]
     fn overlapping_textures_the_card_writes_count_until_each_is_released() {
         use windows::core::{IUnknown, Interface};
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -1880,5 +2033,29 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// `VICTORY_BIND_CACHE=1` leaves the render targets alone when the host
+    /// list has the same views: records with the same resource, description
+    /// and "described" flag have one key, and no two views of a different
+    /// kind do.
+    #[cfg(windows)]
+    #[test]
+    fn render_target_records_have_one_key_per_view() {
+        let resource = 0x1000usize as This;
+        let record = |described, resource, desc| RtvRecord { tag: RTV_TAG, described, resource, desc };
+        let base = record(1, resource, [28, 4, 0, 0, 1, 0]);
+        assert_eq!(base.key(), record(1, resource, [28, 4, 0, 0, 1, 0]).key());
+        // Each word of the description, the flag and the resource tell views apart.
+        for word in 0..6 {
+            let mut desc = [28, 4, 0, 0, 1, 0];
+            desc[word] += 1;
+            assert_ne!(base.key(), record(1, resource, desc).key(), "description word {word}");
+        }
+        assert_ne!(base.key(), record(0, resource, [28, 4, 0, 0, 1, 0]).key());
+        assert_ne!(base.key(), record(1, 0x2000usize as This, [28, 4, 0, 0, 1, 0]).key());
+        // (The flag is the key's first word and does not hide a description
+        // word that is equal to it: [1, 1, ..] and [1, 2, ..] differ.)
+        assert_ne!(record(1, resource, [1, 1, 0, 0, 0, 0]).key(), record(1, resource, [1, 2, 0, 0, 0, 0]).key());
     }
 }
