@@ -312,9 +312,30 @@ fn deep_stacks_are_cut_not_lost() {
 /// elsewhere would end the test with an access violation).
 #[test]
 fn stacks_that_mean_nothing_are_walked_without_a_fault() {
+    use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW};
+    struct Loaded(HMODULE);
+    impl Drop for Loaded {
+        fn drop(&mut self) {
+            // SAFETY: release the reference acquired below, after the walks.
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0) };
+        }
+    }
     let mut symbols = Symbols::new(false);
     symbols.refresh();
-    let modules: Vec<(u64, u64)> = symbols.modules.iter().map(|m| (m.base, m.end)).collect();
+    // Other tests load and unload graphics DLLs. A module snapshot and a
+    // VirtualQuery do not keep their code or unwind tables alive for the
+    // random walks below. Hold each module, skipping any already gone.
+    let mut loaded = Vec::new();
+    let modules: Vec<(u64, u64)> = symbols.modules.iter().filter_map(|m| {
+        let mut module = null_mut();
+        // SAFETY: FROM_ADDRESS treats the pointer as a module address, not
+        // a string. Windows validates it and acquires a loader reference.
+        if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, m.base as *const u16, &mut module) } == 0 {
+            return None;
+        }
+        loaded.push(Loaded(module));
+        Some((m.base, m.end))
+    }).collect();
     assert!(modules.len() > 3);
     let mut sampler = Sampler::new(config(1000));
     // SAFETY: a plain query.

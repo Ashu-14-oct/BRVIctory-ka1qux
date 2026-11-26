@@ -33,6 +33,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub(crate) mod streaming;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -2187,8 +2189,32 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// Handles a write access violation at `at` if the block belongs to our guards
 /// or became writable concurrently.
 pub(crate) fn handle_write_fault(at: usize, instruction: usize) -> bool {
+    let batch = streaming::on();
     let mut g = guards();
-    if open_as(&mut g, at, at + 1, true, Some(instruction)) {
+    let end = if batch {
+        let block = at / BLOCK;
+        // Never speculate through a gap or into a block with an armed
+        // snapshot. Its first write still needs the ordinary single-block
+        // handling, and its saved bytes must not be consumed by neighbours.
+        let mut contiguous = 0;
+        for next in g.protected.range(block..block.saturating_add(streaming::MOST)) {
+            if *next != block + contiguous || g.armed.contains_key(next) {
+                break;
+            }
+            if !g.armed.is_empty()
+                && crate::inplace::pages_of(next.saturating_mul(BLOCK))
+                    .iter()
+                    .any(|at| g.armed.contains_key(&(at / BLOCK)))
+            {
+                break;
+            }
+            contiguous += 1;
+        }
+        streaming::end(at, instruction, contiguous)
+    } else {
+        at.saturating_add(1)
+    };
+    if open_as(&mut g, at, end, true, Some(instruction)) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GuardFaults, 1);
         crate::framelog::add(crate::framelog::T::GuardFaults, 1);

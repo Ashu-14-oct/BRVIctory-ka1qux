@@ -90,6 +90,72 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// Share large 32-bit graphics buffers through the same physical pages.
+/// Adapted from avatarmanz/VIctory-7900XTX's renderer port 1, revision
+/// 0dec5dcc: the title's constants live in such a buffer. Keep the normal
+/// write declarations, fence waits and remapping invalidation.
+pub(crate) fn constants_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+const CONSTANTS_MOST: u64 = 512 << 20;
+
+fn constants_candidate(start: u64, len: u64) -> bool {
+    start >= K64 as u64
+        && start.is_multiple_of(K64 as u64)
+        && ((64 << 20)..=CONSTANTS_MOST).contains(&len)
+        && len.is_multiple_of(K64 as u64)
+        && start.checked_add(len).is_some_and(|end| end <= 1 << 32)
+}
+
+/// A whole registered graphics buffer, including ones normally copied
+/// into VRAM. The mapping guard must live until the caller publishes the
+/// buffer in its lookup and invalidation tables.
+pub(crate) fn constants_for(start: u64, len: u64) -> Option<(Placed, crate::watch::Reading)> {
+    if !constants_on() || !constants_candidate(start, len) {
+        return None;
+    }
+    let reading = crate::watch::title_memory_reading_range_now(start as usize, len as usize)?;
+    let Cover::Run(section, offset) = cover(start as usize, len as usize) else {
+        return None;
+    };
+    if !crate::unified::room(len) {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // Reserve before opening. The existing buffer accounting releases
+    // these bytes only when the final shadow reference is dropped.
+    STATS[3]
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+            bytes.checked_add(len).filter(|&next| {
+                next <= CONSTANTS_MOST && next.saturating_add(STATS[1].load(Ordering::Relaxed)) <= most()
+            })
+        })
+        .ok()?;
+    match place_run(&host.device, start, len, section, offset) {
+        Ok(placed) => {
+            STATS[2].fetch_add(1, Ordering::Relaxed);
+            // Flush deferred copy-back at the title address too. The heap
+            // was opened on an alias of those pages at our own address.
+            crate::lazy::in_place(start as usize, len as usize);
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                megabytes = len >> 20,
+                "a large graphics buffer shares the title's physical pages (VICTORY_PORT_CONSTANTS=1)"
+            );
+            Some((placed, reading))
+        }
+        Err(error) => {
+            STATS[3].fetch_sub(len, Ordering::Relaxed);
+            if let Some(error) = error {
+                tracing::warn!(%error, start, len, "shared graphics buffer refused; using a copy");
+            }
+            None
+        }
+    }
+}
+
 /// The most title memory in place at once, in bytes
 /// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
 /// memory, also those the title never touched.
@@ -227,7 +293,7 @@ pub(crate) fn place_run(device: &ID3D12Device, start: u64, len: u64, section: us
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + bias;
     let count = STRETCHES[0].fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 16 || count.is_power_of_two() {
-        tracing::info!(count, start = format_args!("{start:#x}"), bytes, "title memory in place through a view of ours on its section (VICTORY_STRETCH=1)");
+        tracing::info!(count, start = format_args!("{start:#x}"), bytes, "title memory opened through a view of ours on its section");
     }
     Ok(Placed { buffer, heap, gpu, bias, view: Some(own) })
 }
@@ -659,11 +725,6 @@ pub(crate) fn mapped_end(address: usize, hi: usize) -> usize {
         end += l;
     }
     end.min(hi)
-}
-
-/// Title buffers in place now (`VICTORY_INPLACE=2`).
-pub(crate) fn buffers_in_place() -> u64 {
-    STATS[2].load(Ordering::Relaxed)
 }
 
 /// Counts a window placed by `crate::unified` with the others
@@ -1521,7 +1582,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 || stretch_on() {
+    if level() > 0 || stretch_on() || constants_on() {
         say();
     }
     crate::unified::tick();
@@ -1571,6 +1632,27 @@ pub(crate) fn tick() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constants_candidates_respect_pages_size_and_32_bit_addresses() {
+        let start = 0x1000_0000;
+        let least = 64 << 20;
+        assert!(constants_candidate(start, least));
+        assert!(constants_candidate(start, CONSTANTS_MOST));
+        assert!(constants_candidate((1 << 32) - least, least));
+        for (at, len) in [
+            (0, least),
+            (start + 1, least),
+            (start, least - K64 as u64),
+            (start, least + 1),
+            (start, CONSTANTS_MOST + K64 as u64),
+            ((1 << 32) - least + K64 as u64, least),
+            (1 << 32, least),
+            (!(K64 as u64 - 1), least),
+        ] {
+            assert!(!constants_candidate(at, len), "{at:#x}+{len:#x}");
+        }
+    }
 
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over

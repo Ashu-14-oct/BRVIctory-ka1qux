@@ -409,7 +409,6 @@ pub fn warm(
     pipelines: bool,
     used_pipelines: bool,
 ) -> Result<()> {
-    use std::sync::OnceLock;
     use victory_gpu::shader_cache::PrecompileOutcome;
 
     let threads =
@@ -429,7 +428,6 @@ pub fn warm(
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    let cache_error = OnceLock::new();
     // Cached translations, new translations, cached refusals, new refusals.
     let counts = [const { AtomicUsize::new(0) }; 4];
     for root in &paths {
@@ -444,66 +442,49 @@ pub fn warm(
                 continue;
             };
             let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads.min(jobs.len()))
-                    .map(|_| {
-                        s.spawn(|| {
-                            while cache_error.get().is_none() {
-                                let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                                    break;
-                                };
-                                let Some(bytes) = job.bytes() else { continue };
-                                // As the title passes it: the container's own size
-                                // (a raw source runs on to the end of the file).
-                                let size = bytes.get(0x18..0x1c).map_or(0, |b| {
-                                    u32::from_le_bytes(b.try_into().expect("4")) as usize
-                                });
-                                let Some(container) = bytes.get(..size).filter(|c| c.len() >= 32) else {
-                                    continue;
-                                };
-                                let hash = blake3::hash(container);
-                                if !lock(&seen).insert(hash) {
-                                    continue;
-                                }
-                                let k = match victory_gpu::shader_cache::precompile_shader(container) {
-                                    Ok(PrecompileOutcome::Cached) => 0,
-                                    Ok(PrecompileOutcome::Translated) => 1,
-                                    Ok(PrecompileOutcome::CachedRefusal) => 2,
-                                    Ok(PrecompileOutcome::Refused) => 3,
-                                    Err(error) => {
-                                        let _ = cache_error.set(error);
-                                        break;
-                                    }
-                                };
-                                counts[k].fetch_add(1, Ordering::Relaxed);
-                            }
-                        })
-                    })
-                    .collect();
-                let [cached, translated, cached_refusals, refused] = &counts;
-                report(
-                    entry.path(),
-                    jobs.len(),
-                    "containers",
-                    &next,
-                    started,
-                    &workers,
-                    || {
-                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                        format!(
-                            "; all files so far: {} cached, {} translated, {} cached refusals, {} newly refused",
-                            n(cached),
-                            n(translated),
-                            n(cached_refusals),
-                            n(refused),
-                        )
-                    },
-                );
-            });
-            if let Some(error) = cache_error.get() {
-                anyhow::bail!("could not warm the shader cache: {error}");
-            }
+            let [cached, translated, cached_refusals, refused] = &counts;
+            run_reported(
+                entry.path(),
+                jobs.len(),
+                "containers",
+                threads,
+                started,
+                |index| {
+                    let Some(bytes) = jobs[index].bytes() else {
+                        return Ok(());
+                    };
+                    // As the title passes it: the container's own size
+                    // (a raw source runs on to the end of the file).
+                    let size = bytes.get(0x18..0x1c).map_or(0, |b| {
+                        u32::from_le_bytes(b.try_into().expect("4")) as usize
+                    });
+                    let Some(container) = bytes.get(..size).filter(|c| c.len() >= 32) else {
+                        return Ok(());
+                    };
+                    if !lock(&seen).insert(blake3::hash(container)) {
+                        return Ok(());
+                    }
+                    let k = match victory_gpu::shader_cache::precompile_shader(container) {
+                        Ok(PrecompileOutcome::Cached) => 0,
+                        Ok(PrecompileOutcome::Translated) => 1,
+                        Ok(PrecompileOutcome::CachedRefusal) => 2,
+                        Ok(PrecompileOutcome::Refused) => 3,
+                        Err(error) => anyhow::bail!("could not warm the shader cache: {error}"),
+                    };
+                    counts[k].fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                || {
+                    let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+                    format!(
+                        "; all files so far: {} cached, {} translated, {} cached refusals, {} newly refused",
+                        n(cached),
+                        n(translated),
+                        n(cached_refusals),
+                        n(refused),
+                    )
+                },
+            )?;
         }
     }
     let [cached, translated, cached_refusals, refused] = counts.map(AtomicUsize::into_inner);
@@ -526,51 +507,72 @@ pub fn warm(
     Ok(())
 }
 
-/// Shows on stderr how far `workers` are through `file`'s `jobs` (`next`
-/// hands them out) until they finish: on a terminal one line rewritten
-/// every second, else a line every 10 s; then the file's last line.
+/// Runs a file's jobs and reports progress on stderr every second on a
+/// terminal or every ten seconds otherwise. Prints a final line on completion.
 #[cfg(windows)]
-pub(crate) fn report<T>(
+pub(crate) fn run_reported(
     file: &Path,
     jobs: usize,
     what: &str,
-    next: &AtomicUsize,
+    threads: usize,
     started: std::time::Instant,
-    workers: &[std::thread::ScopedJoinHandle<'_, T>],
+    run: impl Fn(usize) -> Result<()> + Sync,
     extra: impl Fn() -> String,
-) {
+) -> Result<()> {
     use std::io::IsTerminal;
-    if workers.is_empty() {
-        return;
+    use std::sync::{OnceLock, mpsc};
+
+    let workers = threads.min(jobs);
+    if workers == 0 {
+        return Ok(());
     }
     let terminal = std::io::stderr().is_terminal();
     let every = std::time::Duration::from_secs(if terminal { 1 } else { 10 });
+    let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    let error = OnceLock::new();
     let line = || {
-        // `next` counts jobs handed out; a worker still running holds one.
-        let busy = workers.iter().filter(|w| !w.is_finished()).count();
-        let taken = next.load(Ordering::Relaxed).min(jobs);
-        let done = taken.saturating_sub(busy);
+        let done = completed.load(Ordering::Relaxed);
         format!(
             "{}: {done} of {jobs} {what} ({}%), {:.0} s{}",
             file.display(),
-            done * 100 / jobs.max(1),
+            done * 100 / jobs,
             started.elapsed().as_secs_f64(),
             extra()
         )
     };
-    let mut shown = std::time::Instant::now();
-    while !workers.iter().all(|w| w.is_finished()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        if shown.elapsed() >= every {
-            shown = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        // The last worker drops the last sender, waking the reporter immediately.
+        let (alive, finished) = mpsc::channel::<()>();
+        for _ in 0..workers {
+            let alive = alive.clone();
+            let (next, completed, error, run) = (&next, &completed, &error, &run);
+            scope.spawn(move || {
+                while error.get().is_none() {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= jobs {
+                        break;
+                    }
+                    if let Err(e) = run(index) {
+                        let _ = error.set(e);
+                        break;
+                    }
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                drop(alive);
+            });
+        }
+        drop(alive);
+        while finished.recv_timeout(every) == Err(mpsc::RecvTimeoutError::Timeout) {
             if terminal {
                 eprint!("\r{}", line());
             } else {
                 eprintln!("{}", line());
             }
         }
-    }
+    });
     eprintln!("{}{}", if terminal { "\r" } else { "" }, line());
+    error.into_inner().map_or(Ok(()), Err)
 }
 
 #[cfg(not(windows))]

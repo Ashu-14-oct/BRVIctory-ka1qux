@@ -445,6 +445,40 @@ $env:VICTORY_CARD_WINDOWS_MB = "512"     # more of the card for textures
 target\diag\victory.exe run "$g\<the title's exe>" --execute
 ```
 
+`VICTORY_HEAP_WORKER=1` moves the index-picked texture pass to a worker
+when late submissions are active, as they are with the speed defaults
+above. Uploads go ahead of the title's draws, and bakes keep their
+synchronous texture pass. The worker is off by default. Compare it with
+the same save and settings, checking frame times, texture streaming, and
+RAM and VRAM use.
+
+`VICTORY_PORT_CONSTANTS=1` also shares eligible large registered graphics
+buffers with the title, including its constant-data heap. It is off by
+default. The buffer must be 64 to 512 MiB, aligned to 64 KiB, below 4 GiB,
+and backed by consecutive committed pages of one physical section. This
+path shares at most 512 MiB, within the host's shared GPU memory budget
+and `VICTORY_INPLACE_MB`. Other buffers keep the copy path.
+GPU write declarations and fence waits remain active, and remapping
+invalidates the old buffer. This adapts renderer port 1 from
+[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX/tree/0dec5dcc228b6e0b7540d170c2dcd7d52e6d0b99).
+The [synthetic RX 7800 XT benchmark](docs/shared-memory-benchmark.md) shows
+both benefits and regressions: whole-buffer updates became faster, while
+large GPU reads with small updates became slower. It also reduced private
+commit and local GPU use. Keep it off until a game comparison establishes
+that its workload benefits; game FPS has not been measured with this path.
+
+Two separate CPU-copy options keep shader reads in VRAM:
+`VICTORY_GUARD_BATCH=1` batches write guards after consecutive stores from
+a small code window, up to 1 MiB, stopping at gaps and armed snapshots
+(including other aliases). `VICTORY_REFRESH_WORKERS=1` splits staging
+copies of at least 16 MiB across the existing workers; copies already in
+a parallel batch stay serial to avoid nested lock waits. Both are off by
+default. Together they reduced the synthetic full-buffer update from
+58.3 to 50.7 ms on the RX 7800 XT while preserving its VRAM read speed.
+A 192 KiB update became about 0.08 ms slower because batching marks extra
+blocks dirty. See the [CPU-copy comparison](docs/shared-memory-benchmark.md#cpu-copy-optimization)
+before enabling them for a game run.
+
 victory-fork's speed defaults send submissions ahead of the card. On this card
 they bring the street from a median of 0.53 to 0.56 s down to 0.33 to 0.35 s a
 frame, with skin, hair and clothes right in three launches (on earlier builds

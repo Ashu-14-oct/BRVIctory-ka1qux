@@ -552,6 +552,13 @@ pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
 pub(crate) static HEAP_TEXTURES: AtomicU64 = AtomicU64::new(0);
+
+/// The title's recording list or the worker's upload batch.
+pub(crate) enum TexturePass<'a> {
+    Recording(&'a HostList),
+    Worker(&'a mut crate::heap_worker::Batch),
+}
+
 pub(crate) static HEAP_TEXTURE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
@@ -2148,7 +2155,9 @@ impl State {
         split_add(split::SPANS, spans.len() as u64);
         split_add(split::SPAN_BYTES, bytes);
         let textures_began = std::time::Instant::now();
-        self.heap_textures(list, heap, host);
+        if !crate::heap_worker::kick(heap) {
+            Self::heap_textures(TexturePass::Recording(list), heap, host);
+        }
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -2406,6 +2415,10 @@ impl State {
             Some(full) if !bake => (budget.0.min(full.as_millis() as u64), budget.1),
             _ => budget,
         };
+        if !bake && crate::heap_worker::kick(heap) {
+            return true;
+        }
+        let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
         let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
         if bake && n.is_power_of_two() {
             let [slots, due, ..] = HEAP_TEXTURES_QUEUE.each_ref().map(|c| c.load(Ordering::Relaxed));
@@ -2421,7 +2434,7 @@ impl State {
         let began = std::time::Instant::now();
         let uploaded_before = HEAP_TEXTURES.load(Ordering::Relaxed);
         PASS_BUDGET.set(Some(budget));
-        self.heap_textures(list, heap, host);
+        Self::heap_textures(TexturePass::Recording(list), heap, host);
         // A pass takes at most 4,096 slots, and a bake reads whatever its
         // shader picks, once: before a bake the pass runs again for as long
         // as slots were due and it uploaded some, within the bake's time.
@@ -2437,7 +2450,7 @@ impl State {
             }
             let before = HEAP_TEXTURES.load(Ordering::Relaxed);
             PASS_BUDGET.set(Some((budget.0 - spent, budget.1)));
-            self.heap_textures(list, heap, host);
+            Self::heap_textures(TexturePass::Recording(list), heap, host);
             passes += 1;
             if HEAP_TEXTURES.load(Ordering::Relaxed) == before {
                 break;
@@ -2556,9 +2569,11 @@ impl State {
     /// in place of others, and contents changed with no descriptor write,
     /// are missed (hook the page-mapping events for those).
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
-    fn heap_textures(
-        &self,
-        list: &HostList,
+    /// On a thread of its own the pass records into lists of its own, and
+    /// the slots show what they upload from then on
+    /// (`crate::heap_worker`).
+    pub(crate) fn heap_textures(
+        mut destination: TexturePass<'_>,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
     ) {
@@ -2630,7 +2645,13 @@ impl State {
         let part = std::time::Instant::now();
         // Levels on demand: the slots of textures whose levels with memory
         // changed since the last pass are made again from them.
-        host.texture_views_remade();
+        if let TexturePass::Worker(batch) = &mut destination {
+            if host.texture_views_need_remake() {
+                batch.remake();
+            }
+        } else {
+            host.texture_views_remade();
+        }
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
         if room {
@@ -2672,6 +2693,9 @@ impl State {
         static PASSED: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let took = now.saturating_sub(PASSED.swap(now, Ordering::Relaxed)).max(1);
+        // The worker may run two passes in a frame: no shorter than that.
+        let ahead = matches!(destination, TexturePass::Worker(_));
+        let took = if ahead { took.max(100) } else { took };
         let most = (4000 / took).clamp(16, 256);
         // What a table entry of a texture a shader samples says.
         let sampled = UsedResource {
@@ -2736,6 +2760,31 @@ impl State {
                 add(split::STOPPED_ON_TIME, u64::from(began.elapsed() > span));
                 break;
             }
+            if ahead && crate::heap_worker::pause() {
+                break;
+            }
+            let handle = heap.handle(index);
+            let record = handle.and_then(|handle| {
+                if ahead {
+                    crate::descriptor::checked_view_and_key(handle).map(|(view, key)| (view, Some(key)))
+                } else {
+                    crate::descriptor::view(handle).map(|view| (view, None))
+                }
+            });
+            let _object = match (&record, ahead) {
+                (Some((View::Shader(object, _), _)), true) => {
+                    let Some(held) = crate::resource::hold(*object as This) else {
+                        host.texture_slot_done(index, write, None);
+                        continue;
+                    };
+                    Some(held)
+                }
+                _ => None,
+            };
+            if ahead && record.is_none() {
+                host.texture_slot_later(index, write, frame, 1);
+                continue;
+            }
             slot = Some(std::time::Instant::now());
             let bake_source = at < firsts;
             // A placed texture whose memory is not mapped (not streamed in
@@ -2750,11 +2799,11 @@ impl State {
             // page alone, one whose first page is the one missing counted
             // as not there.)
             let mut partly = None;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            if let Some((View::Placed(false, resource, desc), _)) = &record {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 // Of the mips the view shows: what lies behind them is
                 // another texture's.
-                let len = crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc)).unwrap_or(1);
+                let len = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(1);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 // Put into the queue for a material record: only while all
                 // of its memory is there and nothing the card writes lies
@@ -2771,7 +2820,11 @@ impl State {
                     add(split::AWAY, 1);
                     away += 1;
                     // Streamed out: what the slot showed is let go.
-                    host.texture_slot_gone(index, write);
+                    if let TexturePass::Worker(batch) = &mut destination {
+                        batch.unmap(index, write);
+                    } else {
+                        host.texture_slot_gone(index, write);
+                    }
                     host.texture_slot_later(index, write, frame, most);
                     continue;
                 }
@@ -2791,9 +2844,9 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
+            if let Some((View::Shader(object, _), _)) = &record
+                && crate::resource::buffer_bytes(*object as This).is_none()
+                && !crate::resource::title_fills(*object as This)
             {
                 host.texture_slot_done(index, write, None);
                 continue;
@@ -2858,25 +2911,71 @@ impl State {
                 }
             }
             let mirroring = std::time::Instant::now();
-            let view = heap.handle(index).and_then(|handle| {
-                if crate::material_demand::enabled() || crate::descriptor::host::displaced_recovery() {
-                    host.mirror_queued(index, handle, write)
-                } else {
-                    host.mirror(index, handle, true)
+            let view = if ahead {
+                let Some((view, Some(key))) = &record else { continue };
+                if !host.texture_upload_allowed(index, write, *key, Some(view)) {
+                    host.texture_slot_done(index, write, None);
+                    continue;
                 }
-            });
+                Some(view.clone())
+            } else {
+                handle.and_then(|handle| {
+                    if crate::material_demand::enabled() || crate::descriptor::host::displaced_recovery() {
+                        host.mirror_queued(index, handle, write)
+                    } else {
+                        host.mirror(index, handle, true)
+                    }
+                })
+            };
             let mirrored = micros(mirroring);
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
+                    if let (TexturePass::Worker(batch), Some(handle), Some((_, Some(key)))) =
+                        (&mut destination, handle, &record)
+                    {
+                        if let Some(View::Placed(..)) = view {
+                            host.texture_slot_later(index, write, frame, 1);
+                            continue;
+                        }
+                        batch.publish(index, handle, *key, None);
+                    }
                     host.texture_slot_done(index, write, None);
                     continue;
                 }
             };
-            let title_fills = crate::resource::host_resource(resource).is_some_and(crate::texture::title_written);
+            let held = if ahead {
+                let Some(held) = crate::resource::hold(resource) else {
+                    host.texture_slot_later(index, write, frame, 1);
+                    continue;
+                };
+                // Before making its host copy: an unrelated submission's
+                // make_waiting must not publish it ahead of this upload.
+                Some(crate::heap_worker::PendingTexture::new(resource, held))
+            } else {
+                None
+            };
+            let worker_copy = if ahead {
+                let Some(copy) = crate::resource::host_copy(resource) else {
+                    host.texture_slot_later(index, write, frame, 1);
+                    continue;
+                };
+                Some(copy)
+            } else {
+                None
+            };
+            let title_fills = worker_copy.as_ref().map_or_else(
+                || crate::resource::host_resource(resource).is_some_and(crate::texture::title_written),
+                |copy| crate::texture::title_written(&copy.texture),
+            );
             if !title_fills {
                 // a render target, a depth or unordered access texture: the host's own
+                if let (TexturePass::Worker(batch), Some(handle), Some((_, Some(key)))) =
+                    (&mut destination, handle, &record)
+                {
+                    batch.publish(index, handle, *key, held);
+                }
                 host.texture_slot_done(index, write, None);
                 continue;
             }
@@ -2888,7 +2987,27 @@ impl State {
                 crate::texture::upload_again(resource);
             }
             if let Some(view) = &view {
-                readable(list, sampled.kind, view);
+                match &mut destination {
+                    TexturePass::Recording(list) => {
+                        readable(list, sampled.kind, view);
+                    }
+                    TexturePass::Worker(batch) => {
+                        let Some(list) = batch.list() else { break };
+                        let before = list.texture_upload_count();
+                        let alias = readable_resolved(list, sampled.kind, view, placed.as_ref(), true);
+                        if list.texture_upload_count() == before
+                            && !alias
+                            && !crate::texture::host_wrote(resource as usize)
+                            && !list.uploads_texture(resource)
+                        {
+                            host.texture_slot_later(index, write, frame, 1);
+                            continue;
+                        }
+                        if let (Some(handle), Some((_, Some(key)))) = (handle, &record) {
+                            batch.publish(index, handle, *key, held);
+                        }
+                    }
+                }
             }
             // A texture view the host refuses removes the device: name it.
             static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2939,6 +3058,9 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if let TexturePass::Worker(batch) = &mut destination {
+                batch.uploaded(bytes);
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
@@ -4657,9 +4779,20 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
-    const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
-    let view = placed.as_ref().unwrap_or(view);
+    readable_resolved(list, kind, view, placed.as_ref(), false);
+}
+
+/// Returns whether the list reads a texture through a host-side alias copy.
+fn readable_resolved(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    placed: Option<&View>,
+    worker: bool,
+) -> bool {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let view = placed.unwrap_or(view);
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -4686,8 +4819,24 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            let aliased = crate::resource::alias_of(*resource as This).is_some_and(|source| {
+                let _source = if worker {
+                    let Some(source_hold) = crate::resource::hold(source) else { return false };
+                    if crate::resource::alias_of(*resource as This) != Some(source) {
+                        return false;
+                    }
+                    Some(source_hold)
+                } else {
+                    None
+                };
+                let _copy = if worker {
+                    let Some(copy) = crate::resource::host_copy(source) else { return false };
+                    Some(copy)
+                } else {
+                    None
+                };
+                crate::texture::alias(list, *resource as This, source)
+            });
             if !aliased
                 && let Some(t) = crate::resource::host_resource(*resource as This)
                 && crate::texture::title_written(t)
@@ -4723,6 +4872,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     );
                 }
             }
+            return aliased;
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -4736,6 +4886,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    false
 }
 
 /// The pixel shaders whose draws get their slots listed

@@ -154,8 +154,8 @@ struct Last {
     unseen: Option<u64>,
 }
 
-// SAFETY: the staging mapping is written only at submission, under
-// `last`'s lock; the title memory is only read.
+// SAFETY: the staging mapping is written under `last`'s lock. The worker
+// only writes staging that has never been uploaded; the title memory is read.
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
@@ -1301,6 +1301,39 @@ impl Staging {
         size
     }
 
+    /// Detiles the texture memory into the staging buffer ahead of the
+    /// submission, on the thread of `crate::heap_worker`: read through the
+    /// kernel, so that the runtime's remapping never waits for it, whole or
+    /// not at all (the submission then does it, as ever). False if it was
+    /// not read. What the title writes after this is found at submission.
+    pub(crate) fn refresh_ahead(&self) -> bool {
+        let size = self.size;
+        let start = self.memory as usize;
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let last = &mut *last;
+        if last.hash.is_some() || last.asked != 0 || self.uploaded.load(std::sync::atomic::Ordering::Acquire) {
+            // Detiled before: the submission's check is cheap.
+            return true;
+        }
+        if self.on_demand {
+            return false;
+        }
+        let asked = crate::watch::writes(start, start + size, false)
+            .or_else(|| crate::watch::writes_guarded(start, start + size).map(|(now, written, _)| (now, written)));
+        let Some((now, _)) = asked else {
+            return false;
+        };
+        with_read(size, |read| {
+            if !crate::host::read_into_kernel(self.memory, read) {
+                return false;
+            }
+            last.hash = Some(blake3::hash(read));
+            self.detile(read);
+            last.asked = now;
+            true
+        })
+    }
+
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
     /// the texture is read through the kernel, which fails if a page of it
     /// is not there at this moment. Then nothing is taken and the texture
@@ -2050,12 +2083,7 @@ mod title_memory_tests {
     /// Creates a small committed 2D `R8G8B8A8_UNORM` linear texture backed by
     /// title memory, for exercising submission-time prelude uploads on the
     /// host D3D12 device.
-    fn make_test_texture() -> (
-        crate::object::This,
-        *mut u8,
-        usize,
-        &'static windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    ) {
+    fn make_test_texture() -> (crate::object::This, *mut u8, usize) {
         let heap_words: [u32; 5] = [1, 0, 0, 1, 1];
         let desc_words: [u32; 14] = [3, 0, 0, 0, 16, 0, 4, 65537, 28, 1, 0, 256, 0, 0];
         // SAFETY: plain structs with exact repr(C) layouts.
@@ -2089,16 +2117,15 @@ mod title_memory_tests {
             .planes[0]
             .layout
             .size as usize;
-        let host_tex = crate::resource::host_resource(resource).expect("host texture");
-        (resource, mem.cast_mut(), size, host_tex)
+        (resource, mem.cast_mut(), size)
     }
 
-    fn read_texel_byte(
+    fn record_texel_readback(
         host: &crate::host::Host,
+        list: &crate::host::HostList,
         resource: crate::object::This,
         host_tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        extra_list: bool,
-    ) -> u8 {
+    ) -> windows::Win32::Graphics::Direct3D12::ID3D12Resource {
         use windows::Win32::Graphics::Direct3D12::*;
         const COPY_SOURCE: u32 = 0x800;
         // SAFETY: a live host texture.
@@ -2119,9 +2146,7 @@ mod title_memory_tests {
             );
         }
         let readback = host.read_back_buffer(total).expect("read-back buffer");
-        let list = host.new_list().expect("host list");
-        super::upload(&list, resource, host_tex);
-        crate::list::ensure_state(&list, resource, COPY_SOURCE);
+        crate::list::ensure_state(list, resource, COPY_SOURCE);
         let dst = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(&readback) },
@@ -2140,6 +2165,19 @@ mod title_memory_tests {
         };
         // SAFETY: an open list and live resources in COPY_DEST / COPY_SOURCE.
         unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+        readback
+    }
+
+    fn read_texel_byte(
+        host: &crate::host::Host,
+        resource: crate::object::This,
+        host_tex: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        extra_list: bool,
+    ) -> u8 {
+        const COPY_SOURCE: u32 = 0x800;
+        let list = host.new_list().expect("host list");
+        super::upload(&list, resource, host_tex);
+        let readback = record_texel_readback(host, &list, resource, host_tex);
         list.close();
         if extra_list {
             let second = host.new_list().expect("second host list");
@@ -2150,6 +2188,10 @@ mod title_memory_tests {
         } else {
             host.execute(&[&list]);
         }
+        first_texel_byte(&readback)
+    }
+
+    fn first_texel_byte(readback: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u8 {
         let mut mapped = std::ptr::null_mut();
         // SAFETY: the submission has finished; the read-back buffer is mapped
         // and unmapped within this scope.
@@ -2161,6 +2203,51 @@ mod title_memory_tests {
         }
     }
 
+    #[test]
+    fn heap_worker_upload_runs_before_the_title_list() {
+        let Some(host) = crate::host::host() else { return };
+        let (resource, mem, size) = make_test_texture();
+        let title_heap = crate::descriptor::test_view_heap();
+        let heap = crate::descriptor::heap(title_heap);
+        let host_heap = heap.host().expect("host heap");
+        crate::descriptor::create_srv(
+            std::ptr::null(), resource, std::ptr::null(), heap.handle(1).unwrap(),
+        );
+        assert!(!host_heap.made(1));
+        // SAFETY: memory of the committed synthetic texture.
+        unsafe { mem.write_bytes(0x37, size) };
+        crate::heap_worker::schedule_test_upload(heap);
+        // A submission that takes no worker batch still processes textures
+        // made since the last submission. It must leave this one waiting.
+        host.execute(&[]);
+        assert!(!host_heap.made(1), "recording must leave the descriptor untouched");
+        crate::descriptor::create_srv(
+            std::ptr::null(), resource, std::ptr::null(), heap.handle(2).unwrap(),
+        );
+        assert!(!host_heap.made(2), "a new view also waits for the pending worker upload");
+        // A write between recording and submission still has to be visible.
+        // SAFETY: the texture is still alive, and no upload has been submitted.
+        unsafe { mem.write_bytes(0x77, size) };
+        crate::watch::wrote(mem as usize, size);
+        let host_tex = crate::resource::host_resource(resource).expect("host texture");
+        let list = host.new_list().expect("title list");
+        let readback = record_texel_readback(host, &list, resource, host_tex);
+        list.close();
+        host.execute_late_with_worker(vec![crate::list::Detached::ours(list)], vec![0], true);
+        host.execute(&[]);
+        assert!(host_heap.made(1));
+        assert!(host_heap.made(2), "other waiting views are published after the upload is queued");
+        assert_eq!(first_texel_byte(&readback), 0x77);
+        let release = |object| {
+            let release = crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(
+                object, 0x10,
+            );
+            assert_eq!(release(object), 0);
+        };
+        release(title_heap);
+        release(resource);
+    }
+
     /// A title-written texture (e.g. a ring-buffered movie frame) that is
     /// updated by the CPU after a clean submission must upload on that same
     /// submission, not a use late.
@@ -2169,7 +2256,8 @@ mod title_memory_tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (resource, mem, size, host_tex) = make_test_texture();
+        let (resource, mem, size) = make_test_texture();
+        let host_tex = crate::resource::host_resource(resource).expect("host texture");
         // Frame 1: initial contents upload on first submission.
         // SAFETY: `mem` points to `size` bytes of our committed resource.
         unsafe { mem.write_bytes(0x11, size) };
@@ -2196,7 +2284,8 @@ mod title_memory_tests {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let (resource, mem, size, host_tex) = make_test_texture();
+        let (resource, mem, size) = make_test_texture();
+        let host_tex = crate::resource::host_resource(resource).expect("host texture");
         // SAFETY: `mem` points to `size` bytes of our committed resource.
         unsafe { mem.write_bytes(0x33, size) };
         assert_eq!(read_texel_byte(host, resource, host_tex, true), 0x33);

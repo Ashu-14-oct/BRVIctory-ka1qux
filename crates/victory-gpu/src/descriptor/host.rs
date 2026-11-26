@@ -1521,6 +1521,11 @@ impl Drop for HostHeap {
     }
 }
 
+thread_local! {
+    /// Publishing an upload that has already been taken out of the queue.
+    static PUBLISHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2401,6 +2406,10 @@ impl HostHeap {
     /// gives nothing is a whole texture staged and copied for nothing.
     const WAITING_A_PASS: usize = 128;
 
+    pub(crate) fn texture_views_need_remake(&self) -> bool {
+        !self.sampler && !RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     pub(crate) fn texture_views_remade(&self) -> usize {
         if self.sampler {
             return 0;
@@ -2579,27 +2588,37 @@ impl HostHeap {
     /// have put it back from what it saw before; a newer view takes it
     /// away again under `made`).
     pub(crate) fn mirror_queued(&self, index: u32, handle: u64, write: u64) -> Option<View> {
-        self.textures.lock().unwrap_or_else(|e| e.into_inner()).same(index, write)?;
         if displaced_recovery() {
             // SAFETY: the handle is a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             let key = u64::from(generation) << 32 | u64::from(i);
-            if tag == VIEW_TAG
-                && let Some(View::Placed(false, resource, desc)) = view_at(i, generation)
-            {
-                let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-                if placed.displaced.get(&index) == Some(&key) {
-                    let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    let span = placed
-                        .bytes(&resource, crate::resource::first_mip(&desc))
-                        .map(|bytes| (start, start.saturating_add(bytes)));
-                    if span.is_none() || placed.by_slot.get(&index) != span.as_ref() {
-                        return None;
-                    }
-                }
+            let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+            if !self.texture_upload_allowed(index, write, key, view.as_ref()) {
+                return None;
             }
+        } else {
+            self.textures.lock().unwrap_or_else(|e| e.into_inner()).same(index, write)?;
         }
         self.mirror(index, handle, true)
+    }
+
+    pub(crate) fn texture_upload_allowed(
+        &self, index: u32, write: u64, key: u64, view: Option<&View>,
+    ) -> bool {
+        if self.textures.lock().unwrap_or_else(|e| e.into_inner()).same(index, write).is_none() {
+            return false;
+        }
+        if displaced_recovery() && let Some(View::Placed(false, resource, desc)) = view {
+            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if placed.displaced.get(&index) == Some(&key) {
+                let start = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let span = placed
+                    .bytes(resource, crate::resource::first_mip(desc))
+                    .map(|bytes| (start, start.saturating_add(bytes)));
+                return span.is_some() && placed.by_slot.get(&index) == span.as_ref();
+            }
+        }
+        true
     }
 
     pub(crate) fn texture_slot_gone(&self, index: u32, write: u64) -> bool {
@@ -2723,6 +2742,9 @@ impl HostHeap {
     /// `texture`, whether it now holds a view of a texture the title may
     /// fill; `seen` as for [`HostHeap::note_buffer`].
     fn queue_texture(&self, index: u32, texture: bool, seen: bool, frame: u64) {
+        if PUBLISHING.get() {
+            return;
+        }
         let stamp = if tabled_out() { self.tabled_stamp(index) } else { 0 };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         // A table's slot lately: the draw that reads it uploads its
@@ -3202,6 +3224,18 @@ impl HostHeap {
         (looked, due.len() as u64)
     }
 
+    /// Makes host slot `index` from the record at `handle` if it is still
+    /// the one with `key`, whose texture's upload is in the queue now
+    /// (`crate::heap_worker`). The slot's place in the queue of textures
+    /// picked by index was settled when that upload was recorded, and stays
+    /// as it is. False if the title wrote the slot again.
+    pub(crate) fn publish(&self, index: u32, handle: u64, key: u64) -> bool {
+        let was_publishing = PUBLISHING.replace(true);
+        let shown = self.mirror_expected(index, handle, true, false, Some(key)).is_some();
+        PUBLISHING.set(was_publishing);
+        shown
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -3215,6 +3249,17 @@ impl HostHeap {
     /// [`buffer_view_kind`] tells) is made now even when not `for_draw`,
     /// as a draw would make it ([`sync_makes`]).
     fn mirror_as(&self, index: u32, handle: u64, for_draw: bool, make_buffers: bool) -> Option<View> {
+        self.mirror_expected(index, handle, for_draw, make_buffers, None)
+    }
+
+    fn mirror_expected(
+        &self,
+        index: u32,
+        handle: u64,
+        for_draw: bool,
+        make_buffers: bool,
+        expected: Option<u64>,
+    ) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
@@ -3229,10 +3274,17 @@ impl HostHeap {
             }
             return None;
         }
-        // SAFETY: the handle is a descriptor slot in title memory.
-        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = if expected.is_some() {
+            super::checked_record(handle)?
+        } else {
+            // SAFETY: the handle is a descriptor slot in title memory.
+            unsafe { (handle as *const [u32; 3]).read_unaligned() }
+        };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        if expected.is_some_and(|expected| tag != VIEW_TAG || expected != key) {
+            return None;
+        }
         // A slot made from the very record it holds (nearly every mirroring,
         // draws' and passes' alike): nothing to make, and `made`'s lock is
         // not taken. Not while stale slots wait to be made null
@@ -3257,6 +3309,9 @@ impl HostHeap {
             return Some(view);
         }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some() && super::checked_record(handle)? != [tag, i, generation] {
+            return None;
+        }
         let heap_key = std::ptr::from_ref(self) as usize;
         if STALE_LATER_ANY.load(std::sync::atomic::Ordering::Relaxed) {
             // The slot written now is the title's again: whatever stale
@@ -6301,6 +6356,40 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    /// A slot whose texture was uploaded ahead shows it when it is
+    /// published, and does not go back into the queue of textures picked by
+    /// index for that; one the title wrote again is left alone.
+    #[test]
+    fn a_published_slot_stays_out_of_the_queue() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        // 64x64 BC7, one mip, at an address no test and no title uses.
+        let view = |at: u64| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[5]) = (98, 4, 5768, 1);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        let mut title = [0u32; 8];
+        let handle = title.as_mut_ptr() as u64;
+        crate::descriptor::record(handle, view(0x7fec_0000_0000));
+        let (first, key) = crate::descriptor::checked_view_and_key(handle).unwrap();
+        assert!(heap.note_buffer(1, Some(&first), false).is_empty());
+        let (index, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+        assert_eq!(index, 1);
+        // Its upload was recorded: out of the queue, the slot not made yet.
+        heap.texture_slot_done(1, write, None);
+        assert!(!heap.made(1));
+        assert!(heap.publish(1, handle, key));
+        assert!(heap.made(1));
+        assert!(heap.texture_slots_due(u64::MAX, 8).0.is_empty());
+        // Written again since the upload was recorded.
+        crate::descriptor::record(handle, view(0x7feb_0000_0000));
+        assert!(!heap.publish(1, handle, key));
+        assert_ne!(crate::descriptor::checked_view_and_key(handle).unwrap().1, key);
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that

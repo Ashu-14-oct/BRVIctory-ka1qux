@@ -24,6 +24,29 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+pub(crate) mod refresh;
+
+thread_local! {
+    /// A refresh already running as part of a batch must not enqueue more
+    /// work while it holds that shadow's copied-page lock. An older queued
+    /// refresh of the same shadow could otherwise be taken by its caller.
+    static WIDE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct WideWork(bool);
+
+impl WideWork {
+    fn enter() -> Self {
+        Self(WIDE_ACTIVE.replace(true))
+    }
+}
+
+impl Drop for WideWork {
+    fn drop(&mut self) {
+        WIDE_ACTIVE.set(self.0);
+    }
+}
+
 thread_local! {
     /// Room for a page of title memory read to be compared with the copy
     /// ([`Shadow::copy_changed`]) and for the runs found in it, kept
@@ -1627,6 +1650,7 @@ fn workers() -> &'static Workers {
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    let _active = WideWork::enter();
                     job();
                 }
             });
@@ -1638,6 +1662,7 @@ fn workers() -> &'static Workers {
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    let _active = WideWork::enter();
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -4305,7 +4330,12 @@ impl Shadow {
         }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        // The workers touch disjoint pieces of this staging buffer only,
+        // and all join before the dirty ranges or copied pages are used.
+        // SAFETY: this copy owns the mapped destination for this whole range.
+        if !unsafe { refresh::copy_to_host(at, from as *const u8, to - from) } {
+            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
@@ -4611,6 +4641,11 @@ struct Entry {
 /// waiting for it in `lookup` was 6% of a recording thread's samples).
 static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
 
+/// Registered buffers sharing title pages, by their normal lookup key and
+/// end. Remapping checks this small index instead of a bounded scan that
+/// can miss a large buffer with many nested resources.
+static PLACED_BUFFERS: Mutex<BTreeMap<(u64, usize), u64>> = Mutex::new(BTreeMap::new());
+
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -4631,20 +4666,26 @@ pub(crate) fn buffer_generation() -> u64 {
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    let old = buffers().insert(
+    let mut map = buffers();
+    let old = map.insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
         },
     );
+    PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    drop(map);
     crate::memory::ownership_changed(start, old.map_or(len, |e| len.max(e.end - start)));
     BUFFER_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let old = buffers().remove(&(start, resource));
+    let mut map = buffers();
+    let old = map.remove(&(start, resource));
+    PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    drop(map);
     if let Some(old) = old {
         crate::memory::ownership_changed(start, old.end - start);
         BUFFER_GENERATION.fetch_add(1, Ordering::Release);
@@ -4692,14 +4733,27 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
         }
     }
-    // Title buffers in place (`VICTORY_INPLACE=2`) only.
-    if crate::inplace::buffers_in_place() > 0 {
-        // As `lookup` finds a buffer: among the 256 that start below.
+    // The mapping writer excludes creation of a new overlapping shared
+    // buffer until invalidation finishes. Release the index lock before
+    // taking the main buffer lock, as creation takes them in that order.
+    let keys: Vec<_> = PLACED_BUFFERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..(end, 0))
+        .filter(|&(_, &last)| last > at)
+        .map(|(&key, _)| key)
+        .collect();
+    if !keys.is_empty() {
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
-            if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
+        let mut placed = PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            if let Some(entry) = map.get_mut(&key)
+                && entry.end > at
+                && entry.shadow.as_ref().is_some_and(|s| s.place.is_some())
+            {
                 gone.extend(entry.shadow.take());
             }
+            placed.remove(&key);
         }
     }
     let n = gone.len() as u64;
@@ -4992,6 +5046,12 @@ fn lookup_as(address: u64, len: u64, any: bool, cbv: bool, cache: bool) -> Optio
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
+        if let Some((placed, reading)) = crate::inplace::constants_for(key.0, len) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry.end);
+            drop(reading);
+            return entry.shadow.clone();
+        }
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
         let size = len.next_multiple_of(1 << 16);
@@ -5000,8 +5060,14 @@ fn lookup_as(address: u64, len: u64, any: bool, cbv: bool, cache: bool) -> Optio
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && size >= card_limits().0;
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+        if !big
+            && crate::inplace::level() >= 2
+            && let Some(reading) = crate::watch::title_memory_reading_range_now(key.0 as usize, len as usize)
+            && let Some(placed) = crate::inplace::place_for(key.0, len, false)
+        {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry.end);
+            drop(reading);
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;

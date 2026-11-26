@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use super::xgameruntime::{Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing};
 
+#[cfg(windows)]
+mod waiters;
+
 /// The task-queue provider; it is also the interface id titles ask for.
 pub const PROVIDER: Guid = Guid {
     data1: 0x073b_7dcb,
@@ -66,23 +69,49 @@ impl Mode {
 
 /// A title callback and its context (addresses, so tasks can cross threads).
 #[derive(Clone, Copy)]
-struct Task {
+struct CallbackTask {
     context: usize,
-    callback: usize,
+    callback: Callback,
 }
 
-impl Task {
-    fn new(context: *mut c_void, callback: Callback) -> Task {
-        Task {
+impl CallbackTask {
+    fn new(context: *mut c_void, callback: Callback) -> Self {
+        Self {
             context: context as usize,
-            callback: callback as usize,
+            callback,
         }
     }
 
     fn run(self, canceled: bool) {
-        // SAFETY: built from a `Callback` in `new`.
-        let callback: Callback = unsafe { std::mem::transmute(self.callback) };
-        callback(self.context as *mut c_void, canceled);
+        (self.callback)(self.context as *mut c_void, canceled);
+    }
+}
+
+enum Task {
+    Callback(CallbackTask),
+    #[cfg(windows)]
+    Waiter(Arc<waiters::Waiter>),
+}
+
+impl Task {
+    fn new(context: *mut c_void, callback: Callback) -> Self {
+        Self::Callback(CallbackTask::new(context, callback))
+    }
+
+    fn run(self, canceled: bool) {
+        match self {
+            Self::Callback(callback) => callback.run(canceled),
+            #[cfg(windows)]
+            Self::Waiter(waiter) => waiter.run(canceled),
+        }
+    }
+
+    fn cancels_with(&self, _queue: &Arc<Queue>) -> bool {
+        match self {
+            Self::Callback(_) => true,
+            #[cfg(windows)]
+            Self::Waiter(waiter) => waiter.belongs_to(_queue),
+        }
     }
 }
 
@@ -196,6 +225,8 @@ pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
+    #[cfg(windows)]
+    waiters: waiters::Waiters,
 }
 
 impl Queue {
@@ -204,6 +235,8 @@ impl Queue {
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
+            #[cfg(windows)]
+            waiters: waiters::Waiters::default(),
         })
     }
 
@@ -228,6 +261,10 @@ impl Queue {
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
         self.ports[port as usize].submit(task);
+        self.notify_monitors(port);
+    }
+
+    fn notify_monitors(self: &Arc<Self>, port: u32) {
         // Copied out: a monitor may unregister itself.
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
@@ -381,8 +418,18 @@ pub fn XTaskQueueTerminate(
         return E_INVALIDARG;
     };
     queue.terminated.store(true, Ordering::Release);
-    for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
+    #[cfg(windows)]
+    queue.waiters.stop_all(false);
+    for port_id in WORK..=COMPLETION {
+        let port = &queue.ports[port_id as usize];
+        let pending = {
+            let mut tasks = lock(&port.tasks);
+            let (pending, keep): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut *tasks)
+                .into_iter()
+                .partition(|task| task.cancels_with(&queue));
+            *tasks = keep;
+            pending
+        };
         // Dispatches waiting on this queue end: nothing more will come.
         // (Those of other queues on the port see theirs is open and wait
         // on.) After the lock above, so none misses both flag and wake.
@@ -390,6 +437,8 @@ pub fn XTaskQueueTerminate(
         for task in pending {
             task.run(true);
         }
+        #[cfg(windows)]
+        queue.waiters.cancel_pending(port_id);
     }
     if let Some(callback) = callback {
         callback(context);
@@ -611,9 +660,9 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
     call.finished.notify_all();
     drop(done);
     if routine.is_some() {
-        let task = Task::new(block.cast(), complete);
+        let task = CallbackTask::new(block.cast(), complete);
         match queue(handle) {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
+            Some(queue) if queue.submit(COMPLETION, 0, Task::Callback(task)) == S_OK => {}
             _ => task.run(true),
         }
     }
@@ -956,6 +1005,24 @@ extern "system" fn m_submit_delayed(
 ) -> HRESULT {
     XTaskQueueSubmitDelayedCallback(q, port, delay, context, callback)
 }
+extern "system" fn m_register_waiter(
+    _: This,
+    _q: *const Queue,
+    _port: u32,
+    _event: *mut c_void,
+    _context: *mut c_void,
+    _callback: Option<Callback>,
+    _token: *mut u64,
+) -> HRESULT {
+    #[cfg(windows)]
+    return waiters::register(_q, _port, _event, _context, _callback, _token);
+    #[cfg(not(windows))]
+    E_NOTIMPL
+}
+extern "system" fn m_unregister_waiter(_: This, _q: *const Queue, _token: u64) {
+    #[cfg(windows)]
+    waiters::unregister(_q, _token);
+}
 extern "system" fn m_terminate(
     _: This,
     q: *const Queue,
@@ -1008,8 +1075,8 @@ static VTABLE: Methods<31> = Methods([
     m_close as *const (),              // 0x88
     m_submit as *const (),             // 0x90
     m_submit_delayed as *const (),     // 0x98
-    missing::<20> as *const (),        // 0xa0 register a wait handle
-    missing::<21> as *const (),        // 0xa8 unregister it
+    m_register_waiter as *const (),    // 0xa0
+    m_unregister_waiter as *const (),  // 0xa8
     m_terminate as *const (),          // 0xb0
     m_register_monitor as *const (),   // 0xb8
     m_unregister_monitor as *const (), // 0xc0

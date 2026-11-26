@@ -453,6 +453,14 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn submit(&self, lanes: &mut Lanes, id: u64) {
+        if lanes.submit(id) {
+            // A status can complete here and free a queue slot immediately.
+            self.finished.notify_all();
+        }
+        self.work.notify_all();
+    }
 }
 
 /// The walls trace (`VICTORY_WALLS_TRACE`): 0 or unset: off; 1: a line for
@@ -578,31 +586,40 @@ impl Lanes {
         }
     }
 
-    /// Starts the next read of the class with the least virtual time, from
-    /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// Picks a queue head by class time, lane time, and submission order.
+    fn next_read(&self, only_unstaged: bool) -> Option<(u64, u64)> {
+        self.lanes
+            .iter()
+            .filter_map(|(&id, lane)| {
+                let (seq, request) = lane.reads.front()?;
+                let staging = staging_bytes(request);
+                let rank = (self.clock[lane.class], lane.class, lane.clock, *seq, id);
+                (!only_unstaged || staging == 0).then_some((rank, staging))
+            })
+            .min_by_key(|&(rank, _)| rank)
+            .map(|((_, _, _, _, id), staging)| (id, staging))
+    }
+
+    /// Starts the highest-ranked read when staging allows it. While that
+    /// read waits, other queues can start reads that need no staging.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let &(seq, request) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let (mut id, mut staging) = self.next_read(false)?;
+        if staging != 0 && self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
-            return None;
+            (id, staging) = self.next_read(true)?;
         }
-        lane.reads.pop_front();
+        let lane = self.lanes.get_mut(&id)?;
+        let (seq, request) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
-        self.now = self.clock[class];
+        let class = lane.class;
+        // A read that was bypassed can start later with an older clock.
+        // Keep the enqueue baselines moving forward.
+        self.now = self.now.max(self.clock[class]);
         self.clock[class] += size * COST[class];
-        self.lane_now[class] = lane.clock;
+        self.lane_now[class] = self.lane_now[class].max(lane.clock);
         lane.clock += size;
         Some(Job {
             lane: id,
@@ -623,10 +640,11 @@ impl Lanes {
         }
     }
 
-    /// Moves a queue's enqueued commands to the workers.
-    fn submit(&mut self, id: u64) {
+    /// Submits the queue's commands. Returns whether an inline status
+    /// completion freed a queue slot.
+    fn submit(&mut self, id: u64) -> bool {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return false;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -638,7 +656,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return false;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -651,7 +669,9 @@ impl Lanes {
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
             }
         }
+        let statuses_before = lane.statuses.len();
         lane.flush(id);
+        lane.statuses.len() < statuses_before
     }
 }
 
@@ -700,12 +720,11 @@ impl Lane {
     }
 }
 
-/// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// Source bytes charged against the staging budget. File reads can buffer
+/// their input, including the bounce buffer for raw reads into title memory.
+/// Memory sources already hold their input bytes.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK | PAGE_DESTINATION) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
+    if request.options & MEMORY_SOURCE == 0 {
         u64::from(request.source_size)
     } else {
         0
@@ -844,8 +863,7 @@ fn queue(this: QueueRef, command: Command) {
     };
     lane.unsubmitted.push(command);
     if auto_submit && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
-        lanes.submit(id);
-        scheduler.work.notify_all();
+        scheduler.submit(&mut lanes, id);
     }
 }
 
@@ -858,8 +876,7 @@ extern "system" fn submit(this: QueueRef) {
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::debug!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.submit(&mut lanes, id);
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1585,6 +1602,52 @@ mod tests {
     }
 
     #[test]
+    fn status_only_submission_wakes_a_full_queue_waiter() {
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        add_ref_instance(array);
+        let status = Status { array, index: 0 };
+        status.entry().store(E_PENDING, Ordering::Release);
+
+        // Capacity two leaves one usable slot, filled by the status.
+        let mut lane = Lane::new(0, 2);
+        lane.unsubmitted.push(Command::Status(status));
+        let mut lanes = lanes(STAGING);
+        lanes.lanes.insert(0, lane);
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+
+        let woke = std::thread::scope(|scope| {
+            let scheduler = &scheduler;
+            let (ready, waiting) = std::sync::mpsc::channel();
+            let waiter = scope.spawn(move || {
+                let mut lanes = scheduler.lock();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                ready.send(()).unwrap();
+                while lanes.lanes[&0].entries() != 0 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (next, timeout) = scheduler.finished.wait_timeout(lanes, left).unwrap();
+                    if timeout.timed_out() {
+                        return false;
+                    }
+                    lanes = next;
+                }
+                true
+            });
+            // The waiter holds the lock until its condition-variable wait starts.
+            waiting.recv().unwrap();
+            scheduler.submit(&mut scheduler.lock(), 0);
+            waiter.join().unwrap()
+        });
+        let completed = result(array.cast(), 0);
+        release(array);
+        assert_eq!(completed, S_OK);
+        assert!(woke, "submitting the status opened a slot without waking the waiter");
+    }
+
+    #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 4096));
@@ -1595,7 +1658,9 @@ mod tests {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id));
+        for id in 0..3 {
+            l.submit(id);
+        }
         let mut started = [0u32; 3];
         for _ in 0..330 {
             let job = l.start().unwrap();
@@ -1609,25 +1674,65 @@ mod tests {
     }
 
     #[test]
-    fn staging_bounds_compressed_bytes_in_flight() {
+    fn staging_bounds_file_bytes_in_flight() {
+        for options in [ZLIB, 0] {
+            let mut l = lanes(100);
+            l.lanes.insert(0, Lane::new(0, 64));
+            read(&mut l, 0, options, 60);
+            read(&mut l, 0, options, 60);
+            read(&mut l, 0, MEMORY_SOURCE, 1000);
+            l.submit(0);
+            let first = l.start().unwrap();
+            assert!(l.start().is_none(), "60 + 60 > 100, options {options:#x}");
+            l.finish(&first, Err(END_OF_FILE));
+            let second = l.start().unwrap();
+            let memory = l.start().unwrap();
+            assert_eq!((second.staging, memory.staging), (60, 0));
+            // A request larger than the budget can run once the staged read finishes.
+            read(&mut l, 0, options, 500);
+            l.submit(0);
+            assert!(l.start().is_none());
+            l.finish(&second, Ok(()));
+            assert_eq!(l.start().unwrap().staging, 500);
+        }
+    }
+
+    #[test]
+    fn staging_allows_memory_reads_during_an_oversized_file_read() {
         let mut l = lanes(100);
         l.lanes.insert(0, Lane::new(0, 64));
-        read(&mut l, 0, ZLIB, 60);
-        read(&mut l, 0, ZLIB, 60);
-        read(&mut l, 0, 0, 1000); // raw: straight to its destination
+        read(&mut l, 0, 0, 500);
+        read(&mut l, 0, MEMORY_SOURCE, 1000);
+        read(&mut l, 0, 0, 30);
+        l.submit(0);
+
+        let oversized = l.start().unwrap();
+        assert_eq!(oversized.staging, 500);
+        assert_eq!(l.start().expect("memory read needs no staging").staging, 0);
+        assert!(l.start().is_none(), "another file read must wait");
+        l.finish(&oversized, Ok(()));
+        assert_eq!(l.start().unwrap().staging, 30);
+    }
+
+    #[test]
+    fn staging_allows_memory_reads_from_another_queue() {
+        let mut l = lanes(100);
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(0, 64));
+        }
+        read(&mut l, 0, 0, 60);
         l.submit(0);
         let first = l.start().unwrap();
-        assert!(l.start().is_none(), "60 + 60 > 100");
+
+        read(&mut l, 1, 0, 60);
+        read(&mut l, 2, MEMORY_SOURCE, 1000);
+        l.submit(1);
+        l.submit(2);
+        let memory = l.start().expect("second queue can start while the first waits");
+        assert_eq!((memory.lane, memory.staging), (2, 0));
+        assert!(l.start().is_none(), "the staged read still waits for room");
         l.finish(&first, Ok(()));
-        let second = l.start().unwrap();
-        let raw = l.start().unwrap();
-        assert_eq!((second.staging, raw.staging), (60, 0));
-        // Alone, a request larger than the buffer still runs.
-        read(&mut l, 0, ZLIB, 500);
-        l.submit(0);
-        assert!(l.start().is_none());
-        l.finish(&second, Ok(()));
-        assert!(l.start().is_some());
+        assert_eq!(l.start().unwrap().lane, 1);
     }
 
     #[test]

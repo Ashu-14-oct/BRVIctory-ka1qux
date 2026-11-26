@@ -746,15 +746,29 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {
+            let tiled_pitch = m.pitch as usize * n;
+            let height = m.height as usize;
+            let tight = tiled_pitch == bytes && row_pitch == bytes;
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = (u64::from(s) * self.slice_size + m.offset) as usize;
-                for y in 0..m.height as usize {
-                    copy.span(
-                        base + y * m.pitch as usize * n,
-                        z as usize * depth_pitch + y * row_pitch,
-                        bytes,
-                    );
+                let linear_base = z as usize * depth_pitch;
+                if tight {
+                    // Batch adjacent rows. A single multi-megabyte copy can
+                    // bypass the CPU cache and slow down reused textures.
+                    const CHUNK: usize = 64 * 1024;
+                    let slice_bytes = height * bytes;
+                    for offset in (0..slice_bytes).step_by(CHUNK) {
+                        copy.span(
+                            base + offset,
+                            linear_base + offset,
+                            (slice_bytes - offset).min(CHUNK),
+                        );
+                    }
+                } else {
+                    for y in 0..height {
+                        copy.span(base + y * tiled_pitch, linear_base + y * row_pitch, bytes);
+                    }
                 }
             }
             return Ok(());
@@ -872,18 +886,24 @@ impl Buffers<'_> {
         second: Option<usize>,
     ) {
         let len = columns.len() * N;
-        if matches!(self, Self::Window { .. }) {
-            // Run by run: a run can lie partly in the window.
-            for (i, &x) in columns.iter().enumerate() {
-                self.span(t + x * N, l + i * N, N);
-                if let Some(dy) = second {
-                    self.span(t + dy + x * N, l + pitch + i * N, N);
+        match self {
+            Self::Window { tiled, window, .. } => {
+                let start = *window;
+                let end = start + tiled.len();
+                // Column offsets increase with x. Keep the columns that
+                // could overlap either row; span clips any partial runs.
+                let lower_row = t + second.unwrap_or(0);
+                let first = columns.partition_point(|&x| lower_row + x * N + N <= start);
+                let remaining = &columns[first..];
+                let count = remaining.partition_point(|&x| t + x * N < end);
+                for (i, &x) in remaining[..count].iter().enumerate() {
+                    let offset = (first + i) * N;
+                    self.span(t + x * N, l + offset, N);
+                    if let Some(dy) = second {
+                        self.span(t + dy + x * N, l + pitch + offset, N);
+                    }
                 }
             }
-            return;
-        }
-        match self {
-            Self::Window { .. } => unreachable!("taken above"),
             Self::Detile { tiled, linear } => {
                 let (src, _) = tiled[t..].as_chunks::<N>();
                 let (top, rest) = linear[l..].split_at_mut(len);
@@ -1098,6 +1118,35 @@ mod tests {
     }
 
     #[test]
+    fn tightly_packed_linear_volume_keeps_depth_padding() {
+        let height = 257;
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 3,
+            ..desc(64, height, 2, 4, Swizzle::LINEAR)
+        })
+        .unwrap();
+        let row_pitch = 64 * 4;
+        let active_bytes = row_pitch * height as usize;
+        let depth_pitch = active_bytes + 13;
+        let mut linear = vec![0xcc; depth_pitch * 3];
+        for (z, slice) in linear.chunks_exact_mut(depth_pitch).enumerate() {
+            slice[..active_bytes].fill(z as u8 + 1);
+        }
+
+        let mut tiled = vec![0; layout.size as usize];
+        layout.tile(&mut tiled, 0, 0, &linear, row_pitch, depth_pitch).unwrap();
+        for (z, slice) in linear.chunks_exact(depth_pitch).enumerate() {
+            let offset = layout.offset(0, 0, 0, z as u32).unwrap() as usize;
+            assert_eq!(&tiled[offset..offset + active_bytes], &slice[..active_bytes]);
+        }
+
+        let mut back = vec![0xcc; linear.len()];
+        layout.detile(&tiled, 0, 0, &mut back, row_pitch, depth_pitch).unwrap();
+        assert_eq!(back, linear);
+    }
+
+    #[test]
     fn blocks_hold_their_size_in_elements() {
         for log2 in [8u32, 12, 16] {
             let swizzle = match log2 {
@@ -1144,6 +1193,9 @@ mod tests {
                 0,
             ),
             ("RGBA8 4KB_S", desc(1920, 1080, 1, 4, Swizzle::SW_4KB_S), 0),
+            ("RGBA8 linear tight", desc(1920, 1080, 1, 4, Swizzle::LINEAR), 0),
+            ("RGBA8 linear tall", desc(64, 2048, 1, 4, Swizzle::LINEAR), 0),
+            ("RGBA8 linear padded", desc(1919, 1080, 1, 4, Swizzle::LINEAR), 0),
             ("BC7 64KB_D tail", bc(16, Swizzle::SW_64KB_D), 5),
             (
                 "RGBA8 3D 4KB_S",

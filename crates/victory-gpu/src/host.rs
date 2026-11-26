@@ -18,6 +18,11 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+#[cfg(test)]
+mod constants_tests;
+#[cfg(test)]
+mod constants_bench;
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -6498,14 +6503,36 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>) {
+        self.execute_late_with_worker(lists, order, crate::heap_worker::on());
+    }
+
+    pub(crate) fn execute_late_with_worker(
+        &self,
+        mut lists: Vec<crate::list::Detached>,
+        mut order: Vec<usize>,
+        worker: bool,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
         late_threads();
+        // Take worker batches under the same lock that orders GPU submissions.
+        let submitted = worker.then(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut publications = Vec::new();
+        if submitted.is_some() {
+            let first = lists.len();
+            for ready in crate::heap_worker::take_ready() {
+                if let Some(list) = ready.list {
+                    lists.push(crate::list::Detached::ours(list));
+                }
+                publications.push(ready.publication);
+            }
+            order.splice(0..0, first..lists.len());
+        }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true)
+            self.submit_batch(&runs, true, submitted, &publications)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -6790,6 +6817,16 @@ impl Host {
     /// to be done once they have run comes back with the submission lock
     /// still held.
     fn submit<'a>(&'a self, runs: &[&HostList], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        self.submit_batch(runs, late, None, &[])
+    }
+
+    fn submit_batch<'a>(
+        &'a self,
+        runs: &[&HostList],
+        late: bool,
+        submitted: Option<std::sync::MutexGuard<'a, u64>>,
+        publications: &[crate::heap_worker::Publication],
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -6798,7 +6835,7 @@ impl Host {
         crate::profile::seen(crate::profile::Seen::Submit);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -6875,6 +6912,12 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+        }
+        // Earlier lists may still index these slots. Wait for them before
+        // changing a descriptor; this submission's upload preludes run
+        // before all title lists that can read the newly published views.
+        if publications.iter().any(crate::heap_worker::Publication::pending) && flying() {
+            self.settle(&mut submitted, WHY_NEXT);
         }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
@@ -6991,6 +7034,9 @@ impl Host {
         }
         let prepared = std::time::Instant::now();
         if late {
+            for publication in publications {
+                publication.show();
+            }
             *submitted += 1;
             card_fed();
             // SAFETY: closed lists; the fence is ours.
@@ -8600,6 +8646,27 @@ impl HostList {
         self.deferred().texture_uploads.push((copy, staging));
     }
 
+    pub(crate) fn texture_upload_count(&self) -> usize {
+        self.deferred().texture_uploads.len()
+    }
+
+    pub(crate) fn uploads_texture(&self, resource: crate::object::This) -> bool {
+        crate::resource::host_copy(resource).is_some_and(|copy| {
+            self.deferred().texture_uploads.iter().any(|(candidate, _)| {
+                std::sync::Arc::ptr_eq(candidate, &copy)
+            })
+        })
+    }
+
+    /// Detiles worker uploads before the submission-time refresh checks.
+    pub(crate) fn refresh_textures_ahead(&self) -> u64 {
+        self.deferred()
+            .texture_uploads
+            .iter()
+            .filter(|(_, staging)| !staging.refresh_ahead())
+            .count() as u64
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
@@ -9859,6 +9926,18 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        {
+            let [busy, detiling, lists, shown, again, left] =
+                std::array::from_fn::<f64, 6, _>(|i| crate::heap_worker::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if busy > 0.0 {
+                tracing::info!(
+                    "textures picked by index, their own thread (VICTORY_HEAP_WORKER), per frame: {:.1} ms at work, of them {:.1} detiling; \
+                     {lists:.1} lists, {shown:.0} slots shown, {again:.1} written again before, {left:.1} textures left to the submission",
+                    busy / 1e6,
+                    detiling / 1e6
+                );
+            }
+        }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
             [2, 3].map(|i| crate::resource::TWINS[i].swap(0, Ordering::Relaxed) as f64 / frames);

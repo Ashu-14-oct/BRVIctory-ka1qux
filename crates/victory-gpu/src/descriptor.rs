@@ -841,6 +841,12 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
+        if crate::heap_worker::texture_pending(resource) {
+            // The worker notifies again when its upload joins a submission.
+            // Keep these slots waiting until then, even though a host copy
+            // exists now.
+            continue;
+        }
         let handles = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -859,7 +865,9 @@ pub(crate) fn make_waiting() {
                 _ => false,
             };
             if same && let Some(Some(host)) = heap.host.get() {
-                host.mirror(index, handle, true);
+                // A worker may have claimed the texture since the check
+                // above. Preserve the normal waiting check in that case.
+                host.mirror(index, handle, false);
             }
         }
     }
@@ -937,12 +945,29 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 /// b8ff22e).
 #[cfg(windows)]
 pub(crate) fn checked_view(handle: u64) -> Option<View> {
+    checked_view_and_key(handle).map(|(view, _)| view)
+}
+
+/// Reads a title descriptor without dereferencing pages the title can unmap.
+#[cfg(windows)]
+pub(crate) fn checked_view_and_key(handle: u64) -> Option<(View, u64)> {
+    let [tag, i, generation] = checked_record(handle)?;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    Some((view_at(i, generation)?, u64::from(generation) << 32 | u64::from(i)))
+}
+
+#[cfg(windows)]
+fn checked_record(handle: u64) -> Option<[u32; 3]> {
     let mut bytes = [0u8; 12];
     if handle == 0 || !crate::host::read_into(handle as *const u8, &mut bytes) {
         return None;
     }
-    let word = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-    (word(0) == VIEW_TAG).then(|| view_at(word(4), word(8))).flatten()
+    Some(std::array::from_fn(|i| {
+        let i = i * 4;
+        u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap())
+    }))
 }
 
 /// A description of `N` words, if the title passes one.
@@ -1191,6 +1216,22 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_view_heap() -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let description = Extended(
+        HeapDesc { kind: VIEWS_KIND, count: 8, flags: SHADER_VISIBLE, nodes: 0 },
+        Placement { address: 0, size: 0 },
+    );
+    let mut heap = std::ptr::null();
+    assert_eq!(
+        create_heap(std::ptr::null(), &description.0, &HEAP_IIDS[0], &mut heap),
+        object::S_OK
+    );
+    heap
+}
 
 #[cfg(test)]
 mod tests {

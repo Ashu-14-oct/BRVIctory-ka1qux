@@ -277,30 +277,28 @@ pub fn run(paths: &[PathBuf], threads: usize, used_pipelines: bool) -> Result<()
         }
     }
 
-    let next = AtomicUsize::new(0);
     let (made0, loaded0) = pipeline::pipeline_counts();
     let counts = || {
         let (made, loaded) = pipeline::pipeline_counts();
         (made - made0, loaded - loaded0)
     };
-    std::thread::scope(|s| {
-        let workers: Vec<_> = (0..threads.min(todo.len()))
-            .map(|_| {
-                s.spawn(|| {
-                    while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if let Err(why) = prepare(job).and_then(|p| p.make()) {
-                            skip(why);
-                        }
-                    }
-                })
-            })
-            .collect();
-        let (n, what) = (todo.len(), "pipelines to make");
-        crate::translate::report(pack_path, n, what, &next, started, &workers, || {
+    crate::translate::run_reported(
+        pack_path,
+        todo.len(),
+        "pipelines to make",
+        threads,
+        started,
+        |index| {
+            if let Err(why) = prepare(todo[index]).and_then(|p| p.make()) {
+                skip(why);
+            }
+            Ok(())
+        },
+        || {
             let (made, loaded) = counts();
             format!("; {made} made, {loaded} found in the library")
-        });
-    });
+        },
+    )?;
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
     println!(
