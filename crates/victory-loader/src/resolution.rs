@@ -40,6 +40,9 @@
 
 use crate::frame_rate::Patched;
 
+#[cfg(any(windows, test))]
+mod ui_plane;
+
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
@@ -249,12 +252,17 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
 /// # Safety
 /// The image is mapped.
 pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
-    if site.at.checked_add(site.bytes.len()).is_none_or(|end| end > size) {
+    // SAFETY: the caller supplies the mapped image.
+    unsafe { matches_bytes(base, size, site.at, site.bytes) }
+}
+
+unsafe fn matches_bytes(base: usize, size: usize, at: usize, expected: &[u8]) -> Patched {
+    if at.checked_add(expected.len()).is_none_or(|end| end > size) {
         return Patched::Failed("outside the image");
     }
     // SAFETY: inside the mapped image (checked above).
-    let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
-    if there == site.bytes { Patched::Done } else { Patched::Differs }
+    let there = unsafe { std::slice::from_raw_parts((base + at) as *const u8, expected.len()) };
+    if there == expected { Patched::Done } else { Patched::Differs }
 }
 
 /// Writes `code` over `site` if its bytes are the expected ones.
@@ -263,18 +271,24 @@ pub unsafe fn matches(base: usize, size: usize, site: &Site) -> Patched {
 /// The image stays mapped and no thread runs its code yet.
 #[cfg(windows)]
 pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patched {
+    // SAFETY: the caller supplies the mapped image, before title execution.
+    unsafe { write_bytes(base, size, site.at, site.bytes, code) }
+}
+
+#[cfg(windows)]
+unsafe fn write_bytes(base: usize, size: usize, offset: usize, expected: &[u8], code: &[u8]) -> Patched {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if code.len() > site.bytes.len() {
+    if code.len() > expected.len() {
         return Patched::Failed("replacement longer than the bytes compared");
     }
     // SAFETY: the caller's promise.
-    let found = unsafe { matches(base, size, site) };
+    let found = unsafe { matches_bytes(base, size, offset, expected) };
     if found != Patched::Done {
         return found;
     }
-    let at = base + site.at;
+    let at = base + offset;
     let mut old = 0;
     // SAFETY: inside the image (checked); made writable for this and put
     // back; nothing runs it yet.
@@ -289,6 +303,36 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
     Patched::Done
 }
 
+/// Apply dependent sites together, after checking every original byte. Undo
+/// earlier writes if Windows refuses a later one; the title has not run yet.
+#[cfg(windows)]
+unsafe fn write_group(base: usize, size: usize, sites: &[(&Site, &[u8])]) -> Patched {
+    for &(site, code) in sites {
+        if code.len() > site.bytes.len() {
+            return Patched::Failed("replacement longer than the bytes compared");
+        }
+        // SAFETY: the caller supplies the mapped image, before title execution.
+        let found = unsafe { matches(base, size, site) };
+        if found != Patched::Done {
+            return found;
+        }
+    }
+    for (index, &(site, code)) in sites.iter().enumerate() {
+        // SAFETY: the same mapped image; every site was checked above.
+        let done = unsafe { write(base, size, site, code) };
+        if done != Patched::Done {
+            for &(previous, replacement) in sites[..index].iter().rev() {
+                // SAFETY: only our earlier replacement bytes are restored.
+                if unsafe { write_bytes(base, size, previous.at, replacement, &previous.bytes[..replacement.len()]) } != Patched::Done {
+                    return Patched::Failed("could not restore a dependent resolution patch");
+                }
+            }
+            return done;
+        }
+    }
+    Patched::Done
+}
+
 /// Applies what the switches ask for; a line each in the log and on
 /// standard output.
 ///
@@ -299,9 +343,26 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        let separate_ui = ui_plane::requested(
+            (w, h),
+            std::env::var_os("VICTORY_UI_PLANE").as_deref(),
+            std::env::var_os("VICTORY_PLANES").as_deref(),
+        ) && {
+            // SAFETY: the caller's mapped image, before title execution.
+            let done = unsafe { ui_plane::apply(base, size) };
+            if done == Patched::Done {
+                tracing::info!(scene = "1920x1080", interface = "3840x2160", "resolution: separate interface plane patched");
+            } else {
+                tracing::warn!(?done, "resolution: separate interface plane not patched; keeping the ordinary output override");
+            }
+            println!("resolution: 1920x1080 scene, 3840x2160 interface: {done:?}");
+            done == Patched::Done
+        };
+        if !separate_ui {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+            if (w, h) != (3840, 2160) {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
         }
     }
     if let Some(s) = asked_render_scale() {
@@ -403,6 +464,36 @@ mod tests {
         assert!(changed.iter().all(|&i| (0x2c..0x30).contains(&i) || (0x36..0x3a).contains(&i) || (0x64..0x68).contains(&i)));
         assert_eq!(picker_code(7), [0xb8, 7, 0, 0, 0, 0xc3]);
         assert_eq!(pool_check_code(), [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dependent_sites_are_all_checked_before_any_write() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: private mapped memory, freed after every checked patch.
+        unsafe {
+            let place = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!place.is_null());
+            const ORIGINAL: [u8; 4] = [1, 2, 3, 4];
+            let original = ORIGINAL;
+            let first = Site { at: 0x10, what: "first", bytes: &ORIGINAL };
+            let second = Site { at: 0x20, what: "second", bytes: &ORIGINAL };
+            for site in [&first, &second] {
+                std::ptr::copy_nonoverlapping(original.as_ptr(), place.add(site.at), original.len());
+            }
+            let base = place as usize;
+            let changed = Site { at: second.at, what: "changed", bytes: &[1, 2, 3, 5] };
+            assert_eq!(write_group(base, 0x1000, &[(&first, &[9, 8]), (&changed, &[7])]), Patched::Differs);
+            assert_eq!(std::slice::from_raw_parts(place.add(first.at), 4), original);
+            assert!(matches!(write_group(base, 0x22, &[(&first, &[9, 8]), (&second, &[7])]), Patched::Failed(_)));
+            assert_eq!(std::slice::from_raw_parts(place.add(first.at), 4), original);
+            assert!(matches!(write_group(base, 0x1000, &[(&first, &[9, 8]), (&second, &[7; 5])]), Patched::Failed(_)));
+            assert_eq!(std::slice::from_raw_parts(place.add(first.at), 4), original);
+            assert_eq!(write_group(base, 0x1000, &[(&first, &[9, 8]), (&second, &[7])]), Patched::Done);
+            assert_eq!(std::slice::from_raw_parts(place.add(first.at), 4), [9, 8, 3, 4]);
+            assert_eq!(std::slice::from_raw_parts(place.add(second.at), 4), [7, 2, 3, 4]);
+            VirtualFree(place.cast(), 0, MEM_RELEASE);
+        }
     }
 
     #[cfg(windows)]
