@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod refresh_wait;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -107,6 +108,9 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Bounded retry of an already uploaded texture during remapping. A new
+    /// staging buffer still waits for its first contents.
+    retry: refresh_wait::Retry,
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1320,7 +1324,19 @@ impl Staging {
         // stays mapped (see `crate::watch::title_memory_reading`; without
         // it a page went between the asking and the read in runs 71 and
         // 74).
-        let _mapped = if no_wait() {
+        let _mapped = if refresh_wait::enabled() {
+            let can_keep = last.hash.is_some()
+                && self.uploaded.load(std::sync::atomic::Ordering::Acquire)
+                && !self.dirty.load(std::sync::atomic::Ordering::Acquire);
+            let Some(mapped) = last.retry.reading(can_keep, crate::frame::current()) else {
+                // The guard's write epoch was observed above, but its bytes
+                // were not read. They must be checked again, even if the
+                // guard reports no further writes before the retry.
+                last.asked = 0;
+                return 0;
+            };
+            mapped
+        } else if no_wait() {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
