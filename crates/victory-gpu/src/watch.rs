@@ -174,7 +174,7 @@ impl Notes {
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
         match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+            Some(mut pieces) => pieces.all(|(from, to)| {
                 let s = self.read(shard_of(from));
                 s.written.range(from..to).all(|(&p, &w)| each(p, w))
             }),
@@ -186,6 +186,19 @@ impl Notes {
                 all.sort_unstable();
                 all.into_iter().all(|(p, w)| each(p, w))
             }
+        }
+    }
+
+    /// A predicate over the notes needs no page ordering. For wide ranges,
+    /// check each shard directly instead of collecting and sorting its notes.
+    fn all(&self, first: usize, last: usize, mut predicate: impl FnMut(usize, u64) -> bool) -> bool {
+        match pieces(first, last) {
+            Some(mut pieces) => pieces.all(|(from, to)| {
+                self.read(shard_of(from)).written.range(from..to).all(|(&p, &w)| predicate(p, w))
+            }),
+            None => (0..SHARDS).all(|shard| {
+                self.read(shard).written.range(first..last).all(|(&p, &w)| predicate(p, w))
+            }),
         }
     }
 
@@ -231,16 +244,23 @@ impl Notes {
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
-fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
-    if first >= last {
-        return Some(Vec::new());
-    }
-    let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
-    if b - a >= 4 * SHARDS {
+fn pieces(first: usize, last: usize) -> Option<impl Iterator<Item = (usize, usize)>> {
+    let a = first >> SHARD_SHIFT;
+    let past = if first < last { ((last - 1) >> SHARD_SHIFT) + 1 } else { a };
+    if past - a > 4 * SHARDS {
         return None;
     }
-    Some((a..=b).map(|piece| (first.max(piece << SHARD_SHIFT), last.min((piece + 1) << SHARD_SHIFT))).collect())
+    // Most checks cover one or two pieces. Walk them on the stack instead of
+    // allocating a temporary vector for every check in the submission.
+    Some((a..past).map(move |piece| {
+        let end = (piece + 1).saturating_mul(1 << SHARD_SHIFT);
+        (first.max(piece << SHARD_SHIFT), last.min(end))
+    }))
 }
+
+#[cfg(test)]
+#[path = "watch/range_tests.rs"]
+mod range_tests;
 
 /// Parts of [`Notes`] held ([`Notes::hold`]).
 struct Held<'a> {
@@ -272,7 +292,6 @@ impl Held<'_> {
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match pieces(first, last) {
             Some(pieces) => pieces
-                .into_iter()
                 .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
                 .collect(),
             None => {
@@ -1382,7 +1401,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+        && j.notes.all(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -5700,8 +5719,8 @@ mod port7_tests {
         assert_eq!(shards_of(P - 1, P + 1), 0b11);
         assert_eq!(shards_of(63 * P, 65 * P), 1 << 63 | 1);
         assert_eq!(shards_of(5, 5 + SHARDS * P), u64::MAX);
-        assert_eq!(pieces(P - 2, 2 * P + 3), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
-        assert_eq!(pieces(0, 1 << 40), None);
+        assert_eq!(pieces(P - 2, 2 * P + 3).map(|p| p.collect::<Vec<_>>()), Some(vec![(P - 2, P), (P, 2 * P), (2 * P, 2 * P + 3)]));
+        assert!(pieces(0, 1 << 40).is_none());
         let notes = Notes::new();
         let mut want: BTreeMap<usize, u64> = BTreeMap::new();
         let mut seed = 7;
